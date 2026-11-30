@@ -1,98 +1,129 @@
-# dumate-rance
+# 百度搭子Dumate (`magpie-dumate-auth`)
 
-将百度搭子 DuMate 的个人积分接入 **magpie / OpenCode**。基于 [R227BOUT/magpie-dumate](https://github.com/R227BOUT/magpie-dumate) 的 MIT 版本修改，重点修复 macOS 找不到桌面登录态，以及只列出两个默认模型、缺少上下文长度的问题。
+OpenCode 与 [Magpie](https://usemagpie.ai/docs/zh/start) 的 **百度搭子Dumate**（`console.bce.baidu.com` / `dumate.cn`）个人积分供应商插件。重点解决原版浏览器登录后**无法自动获取 Cookie 必须手动 F12 复制**，以及**第二个账号登录不完善 / 桌面端切换后串号**的问题。
 
-**非官方实验版本。** 百度可能调整接口；此前新进程获取 gateway token 曾返回“服务器内部错误”，2026-11-13 后续验证已能在新进程取 token 并正常调用，但尚未完成长期续期或卸载客户端后的验证。遇到此问题请保留 DuMate 客户端；本插件不会静默改走客户端本地代理。
+> 非官方社区集成项目，与百度及 Magpie 官方无隶属关系；调用消耗百度搭子账号个人积分。
 
-## 安装与登录
+---
+
+## 核心改进
+
+- **浏览器自动抓 Cookie 登录（零 Playwright 依赖）**：
+  - 主登录方式通过零依赖原生 WebSocket CDP 拉起本机 Edge / Chrome / Chromium（Windows 优先匹配系统默认浏览器内核）。
+  - 用户扫码或输入账号完成百度登录后，插件自动采集完整 Cookie（含 `httpOnly` 的 `BDUSS`、`bce-sessionid`、`bce-user-info`），校验 `/api/dumate/user/info` 后自动关闭窗口并完成登录，**无需按 F12 手动复制 Cookie**。
+- **彻底完善多账号 / 第二个账号支持**：
+  - **临时隔离环境**：每次自动浏览器登录都在临时 `--user-data-dir` 中启动并在结束后立即销毁，添加第二个账号时绝不会沿用第一个账号的百度登录态。
+  - **`uid` 严格隔离**：所有登录方式（浏览器 / 桌面端 / 手动粘贴）均写入稳定 `uid`（`bceAccountId`），同名账号不互相覆盖，同一账号重登可精准更新。
+  - **桌面端多账号识别与防串号刷新**：支持读取 `qianfan-desktop-app/auth.json` 中 `accountProfiles[]` 全部个人版账号（多账号时弹窗单选导入）；`auth.refresh` 严格比对 `uid` / `profileId`，桌面端切换了账号也绝不会把账号 B 的 Cookie 覆写到账号 A。
+  - **默认浏览器清会话切换**：备用默认浏览器方式在检测到已有账号时自动打开 `/oauth/start` 引导清除百度 Passport 与百度云控制台旧会话；且支持留空自动扫描 Firefox / macOS / Linux 可解密 Cookie 库，或直接粘贴 Cookie-Editor JSON。
+- **OpenCode 2.x 与 Magpie 双重兼容**：拆出标准 [opencode.mjs](opencode.mjs)（`main`）与 [`opencode2.mjs`](opencode2.mjs)（`exports["."]`），同时满足 OpenCode 1.x/2.x 与 Magpie 插件规范。
+
+---
+
+## 名字与包信息
+
+- **Magpie 显示名称**：`百度搭子Dumate`（`package.json` `magpie.name`，`18` 字节，满足 ≤80 字节限制；同步作 `provider.dumate.name`）。
+- **包名与 GitHub 仓库名**：`magpie-dumate-auth`。
+- **Provider ID**：`dumate`（模型入口格式 `dumate/<模型ID>`）。
+
+---
+
+## 登录方式（四选一）
+
+| 方式 | 适用场景 | 说明 |
+| --- | --- | --- |
+| **百度账号浏览器登录（自动获取 Cookie，隔离窗口不串号）** | **推荐**：首次登录与添加第二个账号 | 打开干净隔离的 Edge/Chrome 登录页，完成登录自动捕获含 `httpOnly` 的全部 Cookie 并自动完成接入 |
+| **百度账号（系统默认浏览器 / 切换第二个账号先清旧会话）** | 无 Chromium 内核或使用 Firefox / 默认浏览器 | 已有账号时先打开 `/oauth/start` 清除百度会话；支持留空自动找回 Firefox/macOS/Linux Cookie，或粘贴请求头/JSON |
+| **百度搭子桌面端登录态（自动识别多账号 / 只读 auth.json）** | 本机已安装百度搭子桌面端 | 只读解密 `qianfan-desktop-app/auth.json`；存在多个账号时弹出选择页按需导入，不破坏已有账号 |
+| **手动粘贴 Cookie / JSON 字符串** | 跨机器/手动管理 Cookie | 支持 `Cookie: name=val; ...` 请求头原文或 Cookie-Editor 导出的 JSON 数组（自动过滤过期与非百度域条目） |
+
+---
+
+## 模型目录、上下文与 V4.1 推理档位
+
+插件优先从当前激活桌面账号的 `qianfan_desk_xdg/<bceAccountId>/config/opencode/opencode.json` 提取纯模型元数据（**绝不导入密钥、本地代理或指令**），并保存到配置目录 `magpie-dumate-auth/models.snapshot.json`（兼容只读回退旧版 `dumate-rance/models.snapshot.json` 与内置 `models.default.json`）。
+
+- 内置 `22` 个主流对话模型元数据快照（含 1M 上下文模型 `deepseek-v41-flash`、`deepseek-v4-pro` 等）。
+- **V4.1 推理映射**：前台统一暴露 `none` / `low` / `high` / `max`；对 `deepseek-v41-flash` 自动映射为百度网关支持的 `thinking` / `enable_thinking` 与 `reasoning_effort`（`low → high`，`none` 显式关闭推理）。
+- 网关请求严格限定 `https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions` 且禁用重定向（`redirect: "error"`），不会将凭证发往任何第三方地址。
+
+---
+
+## 余额与每日签到
+
+- **积分用量 (`auth.usage`)**：读取 `/api/dumate/points/quota_overview` 与 `loginBonusInfo`，展示剩余积分、已用进度及最近到期资源包的 `runsOutAt` / `runsOut`。
+- **每日签到 (`auth.checkin`)**：自动识别当日是否已签到；未签时携带 `csrftoken` 调用 `POST /api/dumate/points/loginBonus` 并按账本增量计算本次领取积分数。
+
+---
+
+## 安装
+
+### Magpie
+
+通过命令直接安装：
 
 ```bash
-magpie plugin add github:RanceLee233/dumate-rance
-magpie plugin use github:RanceLee233/dumate-rance dumate
-magpie plugin login dumate
+magpie plugin add github:makise2060/magpie-dumate-auth
 ```
 
-选择“百度搭子桌面端登录态”。请先打开 DuMate 并完成登录。已有其他 DuMate 插件时，`plugin use` 用来指定由本插件提供服务；原插件可以保留或停用，避免重复显示。
+或在 Magpie 配置目录 `plugins.json` 中添加：
 
-插件包名是 `dumate-rance`，供应商 ID 继续使用 `dumate`，模型入口为 `dumate/<模型ID>`。这让已有客户端配置可以继续使用。
+```json
+{
+  "plugins": [
+    { "spec": "github:makise2060/magpie-dumate-auth" }
+  ]
+}
+```
 
-本地开发安装：`magpie plugin add /absolute/path/to/dumate-rance`。
+### OpenCode
 
-## 自动寻找正确位置
+在 `opencode.json` 的 `plugin` 数组中添加：
 
-| 系统 | DuMate 默认登录数据目录 |
+```json
+{
+  "plugin": ["github:makise2060/magpie-dumate-auth"]
+}
+```
+
+---
+
+## 桌面端数据路径与环境变量
+
+| 系统 | 默认数据目录 |
 | --- | --- |
-| macOS | `~/Library/Application Support/qianfan-desktop-app/` |
 | Windows | `%APPDATA%\qianfan-desktop-app\` |
-| Linux | `$XDG_CONFIG_HOME/qianfan-desktop-app/`，未设置时为 `~/.config/qianfan-desktop-app/` |
+| macOS | `~/Library/Application Support/qianfan-desktop-app/` |
+| Linux | `$XDG_CONFIG_HOME/qianfan-desktop-app/`（或 `~/.config/qianfan-desktop-app/`） |
 
-先读取该目录中的 `auth.json` 和 `.cookie-key`，在内存中解密 Cookie；不修改 DuMate 登录文件。支持 `DUMATE_USER_DATA_DIR` 指定不同的数据目录。环境变量必须对运行 magpie 的进程可见，桌面应用不一定继承终端变量。
+可选环境变量：
+- `DUMATE_USER_DATA_DIR`：覆盖桌面端数据目录
+- `DUMATE_OPENCODE_CONFIG`：指定模型目录配置文件绝对路径
+- `DUMATE_NO_BROWSER=1`：禁止启动自动捕获浏览器（常用于测试）
 
-模型配置按当前激活账号查找：
+---
 
-```text
-<数据目录>/qianfan_desk_xdg/<当前账号>/config/opencode/opencode.json
-```
+## 开发与测试
 
-没有激活账号信息时，只在唯一账号目录存在的情况下自动选择；多个账号不猜测。可用 `DUMATE_OPENCODE_CONFIG` 指定配置文件的绝对路径。Linux 默认路径和 Windows APPDATA 路径经过离线测试；真实客户端登录验证仅在 macOS 完成。
-
-## 模型与上下文
-
-读取 `provider.QianfanPersonalQuota.models`，仅导入模型元数据。不会导入其中的 API key、本地代理 URL、headers、插件、命令或权限。
-
-- 使用实际 API `id`；显示名称可能是别名，例如旧的 `glm-5` 配置实际指向 `model-text`。
-- 保留配置声明的上下文、输出上限和输入模态；输入上限来自 `limit.context`，没有时取 `limit.input`。
-- 排除内部任务路由、mock、OCR、embedding、reranker 和专用图像生成入口；重复别名去重。
-- 保留用户在 magpie 中自定义的模型和设置。
-
-2026-11-13 的清单中有 22 个对话入口，包括 DeepSeek、GLM、Kimi、Qwen、豆包和自动路由。**清单存在不代表账号有调用权限或每个模型均已测试。**
-
-`dumate/deepseek-v41-flash` 的渠道配置为 1,000,000 tokens 输入/上下文、384,000 tokens 最大输出，支持图像输入；这是渠道声明，没有进行百万 tokens 极限测试。该模型通过本机 magpie 的小请求已返回成功。其他模型未逐一测试。
-
-V4.1 前台统一提供 `none / low / high / max`。插件只对 `deepseek-v41-flash` 映射：`none` 删除 `reasoning_effort` 并显式关闭 `thinking` 和 `enable_thinking`；`low` 映射为 `high`；`high / max` 保留对应强度并显式开启思考。百度渠道的 `low` 与 `high` 实际使用同一强度，统一选项方便跨供应商切换，不代表上游拥有四种不同预算。未指定档位时保留上游默认行为。已用官方 DuMate 网关的小请求验证显式关闭时不返回推理内容，`max` 可返回推理 token；短请求不能证明实际计算预算。
-
-2026-11-13 通过本机 magpie 实测 `high`：普通计算正确回答、SSE 流式工具调用完整返回、接收工具结果后续答正确；普通回答和续答均返回推理 token。这些检查验证基本调用链，不代表所有任务和长会话均已覆盖。
-
-成功读取后，将纯模型清单保存到 magpie 配置目录下的 `dumate-rance/models.snapshot.json`。读取源文件失败或原文件删除时使用最近的快照；新安装且没有快照时使用包内带日期的参考清单。快照不包含 Cookie、密钥、源文件路径或 API 地址。清单回退只解决模型信息保存，不延长登录有效期。
-
-```bash
-magpie provider models dumate
-magpie model spec dumate/deepseek-v41-flash
-magpie provider test dumate deepseek-v41-flash
-```
-
-最后一条会发一个真实请求，消耗少量积分。源代码变更后，需要重载插件才能更新运行中 host；重载也会清除内存里的 gateway token，接口异常期间请谨慎操作。Codex 的旧聊天可能保留旧模型信息；圆环依赖客户端收到窗口长度，不是名称中的“1M”文字。
-
-如果此前手动把 V4.1 限制为 `high,max`，更新插件并重新加载后，只重置推理档位覆盖即可保留窗口、输出和视觉设置：
-
-```bash
-magpie model spec dumate/deepseek-v41-flash --reasoning auto
-```
-
-## 登录、请求与隐私
-
-沿用上游的三种方式：桌面登录态、浏览器登录后手动复制请求头 Cookie、直接粘贴 Cookie。浏览器方式需要完整请求头 Cookie；`document.cookie` 无法读取 httpOnly 字段。请只在本机 magpie 的登录界面操作，不要把 Cookie 发给维护者或贴进工单。
-
-magpie 将登录态保存到自己的 `plugin-auth.json`；本插件不另存认证快照。Cookie 用于百度官方控制台的 token/积分接口，换取的 token 用于 `https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions`。聊天请求只允许该地址并拒绝重定向。不会向作者服务器上传凭证或对话，也不会调用配置里的 `127.0.0.1` 代理地址。
-
-提供积分用量、到期信息和签到 hook；积分数额以服务器返回为准。签到由 magpie 的设置控制。本插件沿用桌面账号积分，不会生成百度云 API key。
-
-**暂不建议卸载 DuMate。** 云端调用不经过客户端本地代理；虽然本次已验证新进程可获取 token，但尚未验证卸载后的登录恢复与长期续期，不能据此承诺长期独立运行。
-
-## 测试与问题反馈
-
-Node.js 20+ 或 Bun，无需安装依赖：
+Node.js >= 20 或 Bun，零第三方运行时依赖：
 
 ```bash
 npm test
 ```
 
-离线测试涵盖跨平台路径、当前账号选择、加密登录读取、模型字段和 1M 长度、快照回退、凭证隔离、请求地址约束、四档推理映射和 token 生命周期。不联网、不领取积分、不调用真实模型。
+Windows 受限沙箱环境下关闭测试隔离运行：
 
-反馈请提供操作系统、DuMate/magpie 版本及已脱敏的错误信息；不要附 `auth.json`、`.cookie-key`、`plugin-auth.json` 或进程环境变量。
+```powershell
+node --test --test-isolation=none test/*.test.mjs
+```
 
-## 来源与许可证
+---
 
-[上游项目](https://github.com/R227BOUT/magpie-dumate) · [修改说明](NOTICE.md) · [MIT License](LICENSE)
+## 致谢与许可证
 
-DuMate 名称和图标用于识别百度的服务；本项目未经百度或 magpie 官方背书。
+- [makise2060](https://github.com/makise2060)：重构浏览器零依赖 CDP 自动抓 Cookie 登录、多账号 `uid` 隔离、默认浏览器清会话切换、桌面多账号选择与防串号刷新、OpenCode 2.x 适配。
+- [RanceLee233](https://github.com/RanceLee233)：原 `dumate-rance` 跨平台路径、模型发现与持久快照、V4.1 推理映射与测试套件。
+- [R227BOUT](https://github.com/R227BOUT)：原 `magpie-dumate` 实现。
+- [magpie-community/plugins](https://github.com/magpie-community/plugins)：`opencode2.mjs` 通用适配层。
+
+详细声明见 [`NOTICE.md`](NOTICE.md)，本项目基于 [MIT License](LICENSE) 开源。
