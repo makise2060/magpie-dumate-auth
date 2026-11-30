@@ -67,7 +67,9 @@ function saveSnapshot(path, catalog) {
 }
 
 export function loadModels({ sourcePath, snapshotPath, stateDir, userDataDir, env = process.env } = {}) {
-  const store = join(stateDir || join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "magpie"), "dumate-rance")
+  const baseStore = stateDir || join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "magpie")
+  const store = join(baseStore, "magpie-dumate-auth")
+  const legacySnapshot = join(baseStore, "dumate-rance", "models.snapshot.json")
   snapshotPath ??= join(store, "models.snapshot.json")
   sourcePath ??= discoverConfig({ userDataDir, env })
   try {
@@ -83,6 +85,7 @@ export function loadModels({ sourcePath, snapshotPath, stateDir, userDataDir, en
     return catalog.models
   } catch {
     try { return fromSnapshot(readJson(snapshotPath)) } catch {}
+    try { return fromSnapshot(readJson(legacySnapshot)) } catch {}
     try { return fromSnapshot(readJson(new URL("./models.default.json", import.meta.url))) } catch {}
     return {}
   }

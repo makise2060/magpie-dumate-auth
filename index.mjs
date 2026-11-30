@@ -1,67 +1,60 @@
 // OpenCode & Magpie provider plugin for Baidu DuMate (百度搭子 / qianfan-desktop).
 //
-// DuMate (Baidu) signs in through login.bce.baidu.com (Baidu account web OAuth);
-// the desktop app persists the session cookies AES-256-GCM-encrypted in
-// <userData>/auth.json with the key in <userData>/.cookie-key. This plugin
-// reuses that login (read-only) or accepts pasted cookies from a manual browser
-// sign-in. Cookies are exchanged per-session for a gateway token via
-// /api/dumate/app/token/get, then chats go straight to
-// https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions (OpenAI-compatible)
-// and burn the account's personal points. Check-in amounts follow the server.
+// 登录方式（全零 Playwright 依赖，多账号独立 uid 防覆盖）：
+//   1. browserAuto   — 零依赖原生 CDP 启动隔离临时浏览器打开百度云登录页，用户完成
+//                      扫码/密码登录后自动抓取含 httpOnly 的完整 Cookie 并关闭窗口（推荐，支持多账号）。
+//   2. defaultSwitch — 调用系统默认浏览器打开登录/切换页（已有账号自动先清百度会话），
+//                      自动扫描可读浏览器 Cookie（Firefox/macOS/Linux），也可直接粘贴 Cookie/JSON。
+//   3. desktop       — 只读复用本机百度搭子桌面端（qianfan-desktop-app/auth.json + .cookie-key），
+//                      识别全部已登录个人版账号（多账号时弹出选择器），refresh 严格按 uid 匹配绝不串号。
+//   4. manual        — 手动粘贴请求头 Cookie 或 Cookie-Editor JSON 数组。
 //
-// Login methods:
-//   1. desktop  — reuse the local DuMate app login (read-only, recommended)
-//   2. browser  — open login.bce.baidu.com in the default browser, log in, then
-//                 copy the `Cookie` request header of any request from DevTools
-//                 → Network (httpOnly cookies are required, so document.cookie
-//                 will NOT work); no DuMate install needed
-//   3. manual   — paste a "name=value; ..." cookie string directly
+// 聊天转发仅直连 https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions（禁止重定向），
+// 按会话自动向 /api/dumate/app/token/get 换取 gateway token；支持额度查询与每日签到。
 
-import { createDecipheriv } from "node:crypto"
-import { readFileSync, statSync } from "node:fs"
+import { createDecipheriv, createHash, pbkdf2Sync, randomBytes } from "node:crypto"
+import { execFile, spawn } from "node:child_process"
+import { createServer } from "node:http"
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { desktopUserDataDir } from "./paths.mjs"
 import { loadModels } from "./models.mjs"
 import { normalizeReasoningBody } from "./reasoning.mjs"
 
 const PROVIDER_ID = "dumate"
-const PROVIDER_NAME = "百度搭子 DuMate"
+const PROVIDER_NAME = "百度搭子Dumate"
 
 const CONSOLE_BASE = "https://console.bce.baidu.com"
+const CONSOLE_HOST = "console.bce.baidu.com"
 const LOGIN_URL = "https://login.bce.baidu.com/?from=oa_dumate&redirect=https%3A%2F%2Fconsole.bce.baidu.com%2F"
+const PASSPORT_LOGOUT_URL = `https://passport.baidu.com/?logout&tpl=bceplat&u=${encodeURIComponent(LOGIN_URL)}`
+const BCE_LOGOUT_URL = `https://login.bce.baidu.com/logout?redirect=${encodeURIComponent(`${CONSOLE_BASE}/`)}`
 const GATEWAY_BASE = "https://dumate-svc.baidu.com/gateway/apis/v1"
 
+const START_PATH = "/oauth/start"
+const PICK_PATH = "/desktop/pick"
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DuMate/1.0.82 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36"
 
 const TOKEN_TTL_MS = 60 * 60 * 1000 // refresh token hourly; server gives ~14h
+const REQUIRED_COOKIES = ["bce-sessionid"]
+const ALLOWED_COOKIE_DOMAINS = ["baidu.com", "bce.baidu.com", "dumate.cn"]
+const EXPIRED_API_CODES = new Set([10001, 10006])
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-// Fallback model catalog (gateway has no /models endpoint). model-text is the
-// auto-routing alias the desktop app itself uses; the gateway resolves it to
-// live upstreams (observed 2026-10-26: responses always echo "model-text" —
-// the router hides upstream identity; id prefix is "gd-").
+// Fallback model catalog (gateway has no /models endpoint).
 const FALLBACK_MODELS = [
   { id: "model-text", name: "DuMate Auto (智能路由)", context: 192_000, output: 128_000, reasoning: true },
   { id: "dm-auto-model/text.L0", name: "DuMate Auto L0", context: 192_000, output: 128_000, reasoning: true },
 ]
 
-// ---- DuMate desktop login files (read-only) --------------------------------
+// ---- Icon helpers (read-only) ----------------------------------------------
 
-// The provider's picture, as magpie reads it: a data:image URI on the auth hook.
-// Preference order, first hit wins:
-//   1. icon.png next to this file — the app's own artwork, shipped with the plugin
-//   2. the installed DuMate app's icon set — same picture, read in place
-//   3. icon.svg next to this file — vector stand-in if neither PNG is there
-//   4. '' — magpie then draws its generic tile
-// Read-only throughout and every read is guarded, so a missing or unreadable
-// icon degrades down the list instead of failing the plugin.
-const MAX_ICON_URI = 1024 * 1024 // magpie's cap on the icon URI
+const MAX_ICON_URI = 1024 * 1024
 
-// base64 inflates ~4/3, so measure the encoded string, not the file size.
 function pngDataUri(buf) {
   if (!buf?.length) return ""
-  // A file that isn't really a PNG would render as a broken image, so check
-  // the signature before advertising it as image/png.
   if (!(buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47)) return ""
   const encoded = buf.toString("base64")
   if (encoded.length + 32 > MAX_ICON_URI) return ""
@@ -81,20 +74,13 @@ function iconFromDesktopApp() {
     const installJson = JSON.parse(readFileSync(join(desktopUserDataDir(), "install.json"), "utf8"))
     const installDir = String(installJson?.installDir ?? "").trim()
     if (!installDir) return ""
-    // magpie renders icons at 20-40px, so 256 is already past the point where a
-    // bigger source helps; it just triples the base64 cost. Bigger sizes are the
-    // last resort only (i.e. when 256/128 are missing from the install).
     for (const name of ["256x256.png", "128x128.png", "512x512.png"]) {
       try {
         const uri = pngDataUri(readFileSync(join(installDir, "program", "resources", "resources", "icons", name)))
         if (uri) return uri
-      } catch {
-        // try the next size
-      }
+      } catch {}
     }
-  } catch {
-    // no desktop app installed — not an error
-  }
+  } catch {}
   return ""
 }
 
@@ -108,10 +94,33 @@ function iconFromBundle() {
   }
 }
 
-// Evaluated once at load, in the documented preference order.
 const pluginIcon = iconFromPluginDir() || iconFromDesktopApp() || iconFromBundle()
 
-function readDesktopLogin() {
+// ---- DuMate desktop login files (read-only, multi-profile aware) -----------
+
+function decryptDesktopCookieField(encryptedField, key) {
+  if (typeof encryptedField !== "string" || !encryptedField || !key || key.length !== 32) return null
+  try {
+    const buf = Buffer.from(encryptedField, "base64")
+    if (buf.length < 28) return null
+    // Cipher layout (verified against real auth.json): iv(12) + tag(16) + ct
+    const decipher = createDecipheriv("aes-256-gcm", key, buf.subarray(0, 12))
+    decipher.setAuthTag(buf.subarray(12, 28))
+    const plain = Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]).toString("utf8")
+    const arr = JSON.parse(plain)
+    return Array.isArray(arr) && arr.length ? arr : null
+  } catch {
+    return null
+  }
+}
+
+function filterValidDesktopCookies(cookies, nowSec = Date.now() / 1000) {
+  return (Array.isArray(cookies) ? cookies : []).filter(
+    (c) => c && c.name && (!c.expirationDate || Number(c.expirationDate) > nowSec),
+  )
+}
+
+function readDesktopAuthStore() {
   try {
     const dir = desktopUserDataDir()
     const authPath = join(dir, "auth.json")
@@ -119,42 +128,92 @@ function readDesktopLogin() {
     const st = statSync(authPath)
     if (!st.isFile() || st.size <= 0 || st.size > 1024 * 1024) return null
     const auth = JSON.parse(readFileSync(authPath, "utf8"))
-    const cookiesField = auth?.cookies
-    if (typeof cookiesField !== "string" || !cookiesField) return null
     const key = readFileSync(keyPath)
     if (key.length !== 32) return null
-    const buf = Buffer.from(cookiesField, "base64")
-    // Cipher layout (verified against a real auth.json): iv(12) + tag(16) + ct
-    const decipher = createDecipheriv("aes-256-gcm", key, buf.subarray(0, 12))
-    decipher.setAuthTag(buf.subarray(12, 28))
-    const plain = Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]).toString("utf8")
-    const arr = JSON.parse(plain)
-    if (!Array.isArray(arr) || !arr.length) return null
-    const profile = Array.isArray(auth.accountProfiles) && auth.activeProfileId
-      ? auth.accountProfiles.find((p) => p?.profileId === auth.activeProfileId)
-      : null
-    return {
-      cookies: arr,
-      accountId: String(profile?.bceAccountId ?? auth?.accountProfiles?.[0]?.bceAccountId ?? ""),
-      name: String(profile?.displayName ?? auth?.accountProfiles?.[0]?.displayName ?? ""),
-      source: "desktop",
-    }
+    return { auth, key }
   } catch {
     return null
   }
 }
 
-// ---- Cookie helpers (replicates DuMate's utils/cookie.js exactly) ----------
+/** 读取百度搭子桌面端（qianfan-desktop-app/auth.json）全部可用的个人版账号条目。 */
+function readDesktopProfiles() {
+  const store = readDesktopAuthStore()
+  if (!store) return []
+  const { auth, key } = store
+  const profiles = Array.isArray(auth?.accountProfiles) ? auth.accountProfiles : []
+  const out = []
 
-// Serialize cookies for a hostname the way DuMate does: domain-filter, strip
-// quotes, re-quote values containing : | ; = or spaces. POST endpoints reject
-// the request ("登录凭证已过期") when the header is built any other way.
+  if (profiles.length) {
+    for (const p of profiles) {
+      if (!p || (p.loginType && p.loginType !== "bce")) continue
+      const isActive = Boolean(auth.activeProfileId && p.profileId === auth.activeProfileId)
+      const enc = p.encryptedCookies || (isActive ? auth.cookies : "")
+      const rawCookies = decryptDesktopCookieField(enc, key)
+      if (!rawCookies) continue
+      const cookies = filterValidDesktopCookies(rawCookies)
+      if (!cookies.length) continue
+      const uid = String(p.bceAccountId ?? p.bceUserId ?? "").trim()
+      out.push({
+        cookies,
+        accountId: String(p.bceAccountId ?? ""),
+        uid,
+        name: String(p.displayName ?? ""),
+        profileId: String(p.profileId ?? ""),
+        active: isActive,
+        source: "desktop",
+      })
+    }
+  }
+
+  if (!out.length && typeof auth?.cookies === "string" && auth.cookies) {
+    const rawCookies = decryptDesktopCookieField(auth.cookies, key)
+    if (rawCookies) {
+      const cookies = filterValidDesktopCookies(rawCookies)
+      if (cookies.length) {
+        const profile = profiles.find((p) => p?.profileId === auth.activeProfileId) ?? profiles[0] ?? null
+        const uid = String(profile?.bceAccountId ?? profile?.bceUserId ?? "").trim()
+        out.push({
+          cookies,
+          accountId: String(profile?.bceAccountId ?? ""),
+          uid,
+          name: String(profile?.displayName ?? ""),
+          profileId: String(profile?.profileId ?? auth?.activeProfileId ?? ""),
+          active: true,
+          source: "desktop",
+        })
+      }
+    }
+  }
+  return out
+}
+
+/** 保持向后兼容（含 tests/desktop-paths.test.mjs [P1]-[P7] 断言）：返回当前激活的桌面端登录态。 */
+function readDesktopLogin() {
+  const list = readDesktopProfiles()
+  if (!list.length) return null
+  const picked = list.find((p) => p.active) ?? list[0]
+  return {
+    cookies: picked.cookies,
+    accountId: picked.accountId,
+    name: picked.name,
+    ...(picked.uid ? { uid: picked.uid } : {}),
+    ...(picked.profileId ? { profileId: picked.profileId } : {}),
+    source: "desktop",
+  }
+}
+
+// ---- Cookie helpers --------------------------------------------------------
+
+function cookieDomainMatch(domainValue, hostname) {
+  if (!domainValue) return true
+  const domain = String(domainValue).replace(/^\./, "").toLowerCase()
+  const host = String(hostname).toLowerCase()
+  return host === domain || host.endsWith("." + domain)
+}
+
 function buildCookieHeader(cookies, hostname) {
-  const matched = cookies.filter((c) => {
-    if (!c.domain) return true
-    const domain = c.domain.startsWith(".") ? c.domain.slice(1) : c.domain
-    return hostname === domain || hostname.endsWith("." + domain)
-  })
+  const matched = (Array.isArray(cookies) ? cookies : []).filter((c) => cookieDomainMatch(c?.domain, hostname))
   return matched
     .map((c) => {
       let val = String(c.value ?? "").replace(/^["']+|["']+$/g, "")
@@ -164,23 +223,40 @@ function buildCookieHeader(cookies, hostname) {
     .join("; ")
 }
 
-// csrftoken comes from the bce-user-info cookie value for the target host.
 function extractCsrfToken(cookies, hostname) {
-  const hit = cookies.find((c) => {
-    if (c.name !== "bce-user-info") return false
-    if (!hostname || !c.domain) return false
-    const domain = c.domain.startsWith(".") ? c.domain.slice(1) : c.domain
-    return hostname === domain || hostname.endsWith("." + domain)
-  })
+  const hit = (Array.isArray(cookies) ? cookies : []).find(
+    (c) => c?.name === "bce-user-info" && c?.domain && cookieDomainMatch(c.domain, hostname),
+  )
   return hit ? String(hit.value ?? "").replace(/^["']+|["']+$/g, "") : ""
 }
 
-// Parse a pasted "name=value; name2=value2" string into DuMate cookie objects.
-// Pasted strings carry no domain info; ".baidu.com" matches every host we call
-// (console.bce.baidu.com is a subdomain), which is exactly what we need.
+function normalizeCookieInput(raw) {
+  let s = String(raw ?? "").trim()
+  s = s.replace(/^cookie:\s*/i, "").trim()
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) s = s.slice(1, -1).trim()
+  return s
+}
+
+/**
+ * 解析 Cookie 字符串或 Cookie-Editor JSON 数组。
+ * - 原样字符串：保留 `name=value`（去掉换行与 `Cookie:` 前缀），默认域设为 `.baidu.com`。
+ * - JSON 数组：筛选未过期且属于 `.baidu.com`/`.bce.baidu.com`/`.dumate.cn` 的条目。
+ */
 function parseCookieString(raw) {
+  if (Array.isArray(raw)) return filterBaiduCookies(raw)
+  const text = normalizeCookieInput(raw)
+  if (!text) return []
+  if (text.startsWith("[") || text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text)
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.cookies) ? parsed.cookies : []
+      return filterBaiduCookies(list)
+    } catch {
+      return []
+    }
+  }
   const out = []
-  for (const part of String(raw ?? "").split(/;\s*/)) {
+  for (const part of text.replace(/[\r\n]+/g, "; ").split(/;\s*/)) {
     const idx = part.indexOf("=")
     if (idx <= 0) continue
     const name = part.slice(0, idx).trim()
@@ -192,21 +268,72 @@ function parseCookieString(raw) {
   return out
 }
 
-// BDUSS/STOKEN/bce-sessionid are httpOnly, so document.cookie can never carry
-// them — and matrix testing showed the console API needs at least bce-sessionid
-// alongside the visible cookies. The browser method therefore asks for the
-// DevTools Network "Cookie" request header (or the Application panel export),
-// which includes httpOnly entries.
-const REQUIRED_COOKIES = ["bce-sessionid"]
+function filterBaiduCookies(rawCookies, nowMs = Date.now()) {
+  const out = []
+  const seen = new Set()
+  for (const c of Array.isArray(rawCookies) ? rawCookies : []) {
+    const name = String(c?.name ?? "").trim()
+    const value = String(c?.value ?? "")
+    if (!name || !value) continue
+    const expSec = Number(c?.expires ?? c?.expirationDate ?? 0)
+    if (Number.isFinite(expSec) && expSec > 0 && expSec * 1000 <= nowMs) continue
+    const domain = String(c?.domain ?? c?.host ?? c?.host_key ?? ".baidu.com").trim() || ".baidu.com"
+    const bare = domain.replace(/^\./, "").toLowerCase()
+    if (!ALLOWED_COOKIE_DOMAINS.some((root) => bare === root || bare.endsWith("." + root))) continue
+    const key = `${name}\u0000${bare}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ name, value, domain })
+  }
+  return out
+}
 
-// ---- Text safety for user-facing messages ----------------------------------
+function hasRequiredCookies(cookies) {
+  return REQUIRED_COOKIES.every((n) => (Array.isArray(cookies) ? cookies : []).some((c) => c?.name === n && c?.value))
+}
 
-// Everything a hook returns as `message` lands on the account card, in magpie's
-// log and on the terminal. A remote answer is not trusted with control
-// characters: a newline forges a log line, an escape sequence drives the
-// terminal, and a bidi override can turn a name inside out. Visible characters
-// are kept up to a length that fits a card, counting code points so a surrogate
-// pair is never cut in half.
+function uidOf(a) {
+  return String(a?.uid || a?.bceAccountId || "").trim()
+}
+
+function successOf({ cookies, info = null, desktop = null, source = "browser", profileId = "", name = "", accountId = "" } = {}) {
+  const header = cookies.map((c) => `${c.name}=${c.value}`).join("; ")
+  const uid = String(info?.bceAccountId ?? info?.userId ?? desktop?.uid ?? desktop?.accountId ?? "").trim()
+  const displayName = String(info?.displayName ?? desktop?.name ?? name ?? "").trim()
+  const resolvedAccountId = displayName || uid || accountId || PROVIDER_NAME
+  const pid = String(profileId || desktop?.profileId || "").trim()
+  return {
+    type: "success",
+    access: "cookie:" + header,
+    refresh: "",
+    expires: 0,
+    source,
+    accountId: resolvedAccountId,
+    ...(uid ? { uid, bceAccountId: uid } : {}),
+    ...(pid ? { profileId: pid } : {}),
+    name: displayName,
+    cookies,
+  }
+}
+
+function matchesDesktopProfile(profile, auth) {
+  if (!profile || !auth) return false
+  const authUid = uidOf(auth)
+  const profUid = uidOf(profile)
+  if (auth.profileId && profile.profileId) {
+    if (auth.profileId !== profile.profileId) return false
+    return !(authUid && profUid && authUid !== profUid)
+  }
+  if (authUid && profUid) return authUid === profUid
+  if (auth.accountId && profile.accountId && auth.accountId !== PROVIDER_NAME) return auth.accountId === profile.accountId
+  if (!authUid && !auth.profileId && (!auth.accountId || auth.accountId === PROVIDER_NAME)) {
+    return !profUid && !profile.profileId
+  }
+  return false
+}
+
+// ---- Text safety & budgets -------------------------------------------------
+
 const cardText = (value, max = 200) => {
   const cleaned = String(value ?? "")
     // eslint-disable-next-line no-control-regex
@@ -216,20 +343,14 @@ const cardText = (value, max = 200) => {
   return points.length > max ? points.slice(0, max).join("") : cleaned
 }
 
-// checkin runs under a shared 2-minute budget across every provider's accounts,
-// asked one account at a time; a slow account must not eat the others' share.
-// A hook cut short answers failed, which the host retries in half an hour.
 const CHECKIN_BUDGET_MS = 25 * 1000
 
-// ---- Console API (GET works with plain cookie header) ----------------------
+// ---- Console API -----------------------------------------------------------
 
-// Baidu's console redirects expired sessions to an HTML login page with HTTP
-// 200 (fetch follows the 302), so an HTML body means "sign-in expired", not an
-// API error — map it to signIn=expired so magpie prompts a re-login.
 function consoleError(payload, fallback) {
   const msg = typeof payload?.message === "string" ? payload.message : JSON.stringify(payload?.message ?? "")
   const err = new Error(`DuMate 接口错误: ${msg || fallback}`)
-  if (/登录凭证|重新登录|login/i.test(msg)) err.signIn = "expired"
+  if (EXPIRED_API_CODES.has(payload?.code) || /登录凭证|重新登录|login|expired/i.test(msg)) err.signIn = "expired"
   return err
 }
 
@@ -254,7 +375,6 @@ async function consoleGet(path, cookieStr) {
   let payload = null
   try { payload = JSON.parse(text) } catch {}
   if (payload === null || typeof payload !== "object") {
-    // HTML login page (session expired) or other non-JSON body.
     if (/登录|login|<!DOCTYPE|<html/i.test(text.slice(0, 500))) throw htmlSignInError()
     throw new Error(`DuMate console HTTP ${res.status} 非 JSON 响应`)
   }
@@ -263,10 +383,9 @@ async function consoleGet(path, cookieStr) {
   return payload?.result
 }
 
-// POST needs domain-filtered cookies + csrftoken header + XHR headers.
 async function consolePost(path, body, cookies) {
-  const cookieStr = buildCookieHeader(cookies, "console.bce.baidu.com")
-  const csrftoken = extractCsrfToken(cookies, "console.bce.baidu.com")
+  const cookieStr = buildCookieHeader(cookies, CONSOLE_HOST)
+  const csrftoken = extractCsrfToken(cookies, CONSOLE_HOST)
   const res = await fetch(`${CONSOLE_BASE}${path}`, {
     method: "POST",
     headers: {
@@ -295,9 +414,14 @@ async function consolePost(path, body, cookies) {
   return payload?.result
 }
 
-// ---- Gateway token (single-flight cache) ------------------------------------
+async function validateConsoleSession(cookies) {
+  const header = buildCookieHeader(cookies, CONSOLE_HOST)
+  return await consoleGet("/api/dumate/user/info", header)
+}
 
-const tokenCache = new Map() // cookieHeader -> { token, expiresAt, pending }
+// ---- Gateway token (single-flight cache) -----------------------------------
+
+const tokenCache = new Map() // cookieHeader -> { token, expiresAt }
 
 async function fetchGatewayToken(cookieHeader) {
   const cached = tokenCache.get(cookieHeader)
@@ -318,9 +442,863 @@ async function fetchGatewayToken(cookieHeader) {
   return next
 }
 
+// ---- 本机浏览器检测、零依赖 CDP 自动抓 Cookie、可读 Cookie 库找回 ------------
+
+function execText(file, args, timeout = 4000) {
+  return new Promise((resolve) => {
+    execFile(file, args, { timeout, encoding: "utf8", windowsHide: true }, (err, stdout) => {
+      resolve(err ? "" : String(stdout ?? "").trim())
+    })
+  })
+}
+
+async function detectWindowsBrowserOrder() {
+  if (process.platform !== "win32") return ["edge", "chrome", "brave", "chromium"]
+  const out = await execText("reg", [
+    "query",
+    "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice",
+    "/v",
+    "ProgId",
+  ], 2500)
+  if (/ChromeHTML/i.test(out)) return ["chrome", "edge", "brave", "chromium"]
+  if (/BraveHTML/i.test(out)) return ["brave", "edge", "chrome", "chromium"]
+  return ["edge", "chrome", "brave", "chromium"]
+}
+
+async function findBrowserExecutables() {
+  const byFamily = { edge: [], chrome: [], brave: [], chromium: [] }
+  if (process.platform === "win32") {
+    const roots = [process.env["PROGRAMFILES(X86)"], process.env.PROGRAMFILES, process.env.LOCALAPPDATA].filter(Boolean)
+    for (const r of roots) {
+      byFamily.edge.push(join(r, "Microsoft", "Edge", "Application", "msedge.exe"))
+      byFamily.chrome.push(join(r, "Google", "Chrome", "Application", "chrome.exe"))
+      byFamily.brave.push(join(r, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"))
+    }
+  } else if (process.platform === "darwin") {
+    byFamily.edge.push("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")
+    byFamily.chrome.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    byFamily.brave.push("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")
+    byFamily.chromium.push("/Applications/Chromium.app/Contents/MacOS/Chromium")
+  } else {
+    byFamily.edge.push("/usr/bin/microsoft-edge")
+    byFamily.chrome.push("/usr/bin/google-chrome")
+    byFamily.chromium.push("/usr/bin/chromium", "/usr/bin/chromium-browser")
+    byFamily.brave.push("/usr/bin/brave-browser")
+  }
+  const order = await detectWindowsBrowserOrder()
+  const out = []
+  for (const fam of order) out.push(...(byFamily[fam] || []))
+  return out.filter((p) => {
+    try {
+      return existsSync(p)
+    } catch {
+      return false
+    }
+  })
+}
+
+async function openCdpWebSocket(wsUrl) {
+  const WS = globalThis.WebSocket
+  if (typeof WS !== "function") throw new Error("当前运行时不支持 WebSocket")
+  const ws = new WS(wsUrl)
+  let seq = 0
+  const pending = new Map()
+  ws.addEventListener("message", (ev) => {
+    try {
+      const msg = JSON.parse(String(ev.data))
+      if (msg.id && pending.has(msg.id)) {
+        const p = pending.get(msg.id)
+        pending.delete(msg.id)
+        p(msg)
+      }
+    } catch {}
+  })
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("CDP 连接超时")), 8000)
+    ws.addEventListener("open", () => { clearTimeout(t); resolve() }, { once: true })
+    ws.addEventListener("error", () => { clearTimeout(t); reject(new Error("无法连接到浏览器调试端口")) }, { once: true })
+  })
+  return {
+    send(method, params = {}) {
+      return new Promise((resolve, reject) => {
+        const id = ++seq
+        const t = setTimeout(() => { pending.delete(id); reject(new Error(`CDP ${method} 超时`)) }, 8000)
+        pending.set(id, (msg) => {
+          clearTimeout(t)
+          if (msg.error) reject(new Error(msg.error.message || `CDP ${method} error`))
+          else resolve(msg.result)
+        })
+        ws.send(JSON.stringify({ id, method, params }))
+      })
+    },
+    close() {
+      try {
+        ws.close()
+      } catch {}
+    },
+  }
+}
+
+async function launchIsolatedCdpBrowser(url, signal) {
+  if (process.env.DUMATE_NO_BROWSER === "1") throw new Error("DUMATE_NO_BROWSER=1，禁止启动本机浏览器")
+  const bins = await findBrowserExecutables()
+  if (!bins.length) throw new Error("未找到可用的本机 Edge / Chrome / Chromium 浏览器")
+  const profileDir = mkdtempSync(join(tmpdir(), "dumate-cdp-"))
+  let child = null
+  let exited = false
+  let spawnErr = null
+  let cdp = null
+
+  const cleanup = async () => {
+    try {
+      cdp?.close?.()
+    } catch {}
+    cdp = null
+    try {
+      if (child && !child.killed) child.kill()
+    } catch {}
+    await sleep(250)
+    try {
+      rmSync(profileDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 })
+    } catch {}
+  }
+
+  try {
+    child = spawn(
+      bins[0],
+      [`--user-data-dir=${profileDir}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--new-window", url],
+      { stdio: ["ignore", "ignore", "ignore"], detached: false, windowsHide: false },
+    )
+    child.on("error", (e) => { spawnErr = e })
+    child.on("exit", () => { exited = true })
+    const portFile = join(profileDir, "DevToolsActivePort")
+    const deadline = Date.now() + 20_000
+    let port = 0
+    let browserWsPath = ""
+    while (Date.now() < deadline && !port) {
+      if (signal?.aborted) throw new Error("DuMate 登录已取消")
+      if (spawnErr) throw spawnErr
+      if (exited) throw new Error("浏览器在启动完成前已关闭")
+      try {
+        const lines = readFileSync(portFile, "utf8").split(/\r?\n/)
+        const parsed = Number(lines[0])
+        if (Number.isInteger(parsed) && parsed > 0) {
+          port = parsed
+          browserWsPath = String(lines[1] || "").trim()
+          break
+        }
+      } catch {}
+      await sleep(200)
+    }
+    if (!port) throw new Error("浏览器调试端口启动超时")
+
+    return {
+      isClosed: () => exited,
+      async readCookies() {
+        if (exited) return []
+        if (!cdp) {
+          let wsUrl = browserWsPath ? `ws://127.0.0.1:${port}${browserWsPath}` : ""
+          let useStorage = true
+          try {
+            const list = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) })).json()
+            const page = Array.isArray(list) ? list.find((t) => t.type === "page" && t.webSocketDebuggerUrl) : null
+            if (page?.webSocketDebuggerUrl) {
+              wsUrl = page.webSocketDebuggerUrl
+              useStorage = false
+            }
+          } catch {}
+          if (!wsUrl) return []
+          cdp = await openCdpWebSocket(wsUrl)
+          cdp._useStorage = useStorage
+        }
+        try {
+          const res = await cdp.send(cdp._useStorage ? "Storage.getCookies" : "Network.getAllCookies")
+          return filterBaiduCookies(res?.cookies)
+        } catch {
+          try {
+            cdp.close()
+          } catch {}
+          cdp = null
+          return []
+        }
+      },
+      close: cleanup,
+    }
+  } catch (e) {
+    await cleanup()
+    throw e
+  }
+}
+
+/**
+ * 自动浏览器登录（推荐）：零依赖启动隔离临时浏览器访问百度登录页，
+ * 轮询 CDP 自动捕获含 httpOnly 的完整 Cookie 并关闭窗口；每次全新临时目录，多账号完全不串号。
+ */
+async function browserAutoSignIn(opts = {}) {
+  const timeoutMs = Number(opts.timeoutMs) || 5 * 60_000
+  const pollMs = Number(opts.pollIntervalMs) || 1200
+  const launcher = typeof opts.launchBrowser === "function" ? opts.launchBrowser : launchIsolatedCdpBrowser
+  const onSuccess = typeof opts.onSuccess === "function" ? opts.onSuccess : null
+  const outerSignal = opts.signal
+
+  if (outerSignal?.aborted) {
+    return {
+      url: "",
+      instructions: "",
+      method: "auto",
+      callback: async () => ({ type: "failed", error: "DuMate 登录已取消" }),
+    }
+  }
+
+  let browser = null
+  let cleaned = false
+  const closeBrowser = async () => {
+    if (cleaned) return
+    cleaned = true
+    try {
+      await browser?.close?.()
+    } catch {}
+  }
+
+  try {
+    browser = await launcher(LOGIN_URL, outerSignal)
+  } catch (e) {
+    await closeBrowser()
+    return {
+      url: "",
+      instructions: "",
+      method: "auto",
+      callback: async () => ({
+        type: "failed",
+        error: `未能启动本机自动捕获浏览器（${e?.message ?? e}）；可改用「系统默认浏览器 / 切换新账号」或「手动粘贴 Cookie / JSON」`,
+      }),
+    }
+  }
+
+  return {
+    url: LOGIN_URL,
+    opened: true,
+    instructions: "已在隔离的本机浏览器窗口打开百度搭子登录页：扫码或输入账号完成登录后会自动捕获 Cookie 并关闭窗口，无需手动 F12 复制。",
+    method: "auto",
+    async callback(_code, cbOpts = {}) {
+      const sig = cbOpts?.signal
+      if (sig?.aborted || outerSignal?.aborted) {
+        await closeBrowser()
+        return { type: "failed", error: "DuMate 登录已取消" }
+      }
+      const onAbort = () => { void closeBrowser() }
+      sig?.addEventListener?.("abort", onAbort, { once: true })
+      outerSignal?.addEventListener?.("abort", onAbort, { once: true })
+
+      const deadline = Date.now() + timeoutMs
+      let firstSessionWithoutCsrfAt = 0
+      let lastProbedHash = ""
+      try {
+        while (Date.now() < deadline) {
+          if (sig?.aborted || outerSignal?.aborted) {
+            return { type: "failed", error: "DuMate 登录已取消" }
+          }
+          if (browser?.isClosed?.()) {
+            return { type: "failed", error: "登录窗口已关闭，未检测到完整的百度登录状态" }
+          }
+          const rawCookies = await browser.readCookies().catch(() => [])
+          const cookies = filterBaiduCookies(rawCookies)
+          if (hasRequiredCookies(cookies)) {
+            const hasCsrf = cookies.some((c) => c.name === "bce-user-info" && c.value)
+            if (!hasCsrf) {
+              if (!firstSessionWithoutCsrfAt) firstSessionWithoutCsrfAt = Date.now()
+              // 等 console SPA 完成首次响应把 bce-user-info 写入后再校验（最多等 2.5s）
+              if (Date.now() - firstSessionWithoutCsrfAt < 2500) {
+                await sleep(Math.min(pollMs, 600))
+                continue
+              }
+            }
+            const header = buildCookieHeader(cookies, CONSOLE_HOST)
+            const hash = createHash("sha256").update(header).digest("hex")
+            if (hash !== lastProbedHash) {
+              lastProbedHash = hash
+              try {
+                const info = await consoleGet("/api/dumate/user/info", header)
+                const res = successOf({ cookies, info, source: "browser" })
+                onSuccess?.(res)
+                return res
+              } catch {}
+            }
+          }
+          await sleep(pollMs)
+        }
+        return { type: "failed", error: "DuMate 浏览器登录等待超时（5 分钟），请重试" }
+      } finally {
+        sig?.removeEventListener?.("abort", onAbort)
+        outerSignal?.removeEventListener?.("abort", onAbort)
+        await closeBrowser()
+      }
+    },
+  }
+}
+
+// ---- 系统默认浏览器引导（多账号清会话 + 自动尝试读取本机可读 Cookie 库）----
+
+async function openReadonlySqlite(file) {
+  try {
+    const { Database } = await import("bun:sqlite")
+    const db = new Database(file, { readonly: true })
+    return { all: (sql) => db.query(sql).all(), close: () => db.close() }
+  } catch {}
+  try {
+    const { DatabaseSync } = await import("node:sqlite")
+    const db = new DatabaseSync(file, { readOnly: true })
+    return { all: (sql) => db.prepare(sql).all(), close: () => db.close() }
+  } catch {}
+  return null
+}
+
+async function copySqliteAndQuery(file, sql) {
+  const dir = mkdtempSync(join(tmpdir(), "dumate-sq-"))
+  const copy = join(dir, "db.sqlite")
+  let db = null
+  try {
+    copyFileSync(file, copy)
+    for (const ext of ["-wal", "-shm"]) {
+      if (existsSync(file + ext)) copyFileSync(file + ext, copy + ext)
+    }
+    db = await openReadonlySqlite(copy)
+    return db ? db.all(sql) : []
+  } catch {
+    return []
+  } finally {
+    try { db?.close?.() } catch {}
+    try { rmSync(dir, { recursive: true, force: true }) } catch {}
+  }
+}
+
+async function windowsDpapiUnprotect(encryptedKeyB64) {
+  if (process.platform !== "win32" || !encryptedKeyB64) return null
+  const raw = Buffer.from(encryptedKeyB64, "base64")
+  if (raw.subarray(0, 5).toString("latin1") !== "DPAPI") return null
+  const enc = raw.subarray(5).toString("base64")
+  const ps = `Add-Type -AssemblyName System.Security; $b=[Convert]::FromBase64String('${enc}'); $d=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'); [Convert]::ToBase64String($d)`
+  const out = await execText("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], 6000)
+  return out ? Buffer.from(out, "base64") : null
+}
+
+function decryptChromiumCookieValue(masterKey, rawValue, hostKey, plainValue, platform = process.platform) {
+  if (typeof plainValue === "string" && plainValue) return plainValue
+  if (!rawValue || !rawValue.length || !masterKey) return ""
+  const buf = Buffer.isBuffer(rawValue) ? rawValue : Buffer.from(rawValue)
+  const head = buf.subarray(0, 3).toString("latin1")
+  if (head === "v20") return ""
+  if (head !== "v10" && head !== "v11") return buf.toString("utf8")
+  try {
+    let plain
+    if (platform === "win32") {
+      if (buf.length < 31) return ""
+      const iv = buf.subarray(3, 15)
+      const data = buf.subarray(15, buf.length - 16)
+      const tag = buf.subarray(buf.length - 16)
+      const decipher = createDecipheriv("aes-256-gcm", masterKey, iv)
+      decipher.setAuthTag(tag)
+      plain = Buffer.concat([decipher.update(data), decipher.final()])
+    } else {
+      const decipher = createDecipheriv("aes-128-cbc", masterKey, Buffer.alloc(16, 0x20))
+      plain = Buffer.concat([decipher.update(buf.subarray(3)), decipher.final()])
+    }
+    if (plain.length >= 32 && hostKey) {
+      const digest = createHash("sha256").update(String(hostKey)).digest()
+      if (plain.subarray(0, 32).equals(digest)) plain = plain.subarray(32)
+    }
+    return plain.toString("utf8")
+  } catch {
+    return ""
+  }
+}
+
+async function discoverLocalBaiduCookies() {
+  const candidates = []
+  // Firefox 明文 cookies.sqlite（全平台可直接读取）
+  const ffRoots = process.platform === "win32" && process.env.APPDATA
+    ? [join(process.env.APPDATA, "Mozilla", "Firefox", "Profiles")]
+    : process.platform === "darwin"
+      ? [join(homedir(), "Library", "Application Support", "Firefox", "Profiles")]
+      : [join(homedir(), ".mozilla", "firefox")]
+  for (const root of ffRoots) {
+    if (!existsSync(root)) continue
+    try {
+      for (const ent of readdirSync(root, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue
+        const dbFile = join(root, ent.name, "cookies.sqlite")
+        if (!existsSync(dbFile)) continue
+        const rows = await copySqliteAndQuery(
+          dbFile,
+          "SELECT host, name, value, expiry FROM moz_cookies WHERE host LIKE '%baidu.com%' OR host LIKE '%dumate.cn%'",
+        )
+        const cookies = filterBaiduCookies(rows.map((r) => ({ name: r.name, value: r.value, domain: r.host, expires: r.expiry })))
+        if (hasRequiredCookies(cookies)) candidates.push(cookies)
+      }
+    } catch {}
+  }
+
+  // macOS / Linux / 非 v20 的 Chromium profile
+  const roots = process.platform === "darwin"
+    ? [
+        { dir: join(homedir(), "Library", "Application Support", "Microsoft Edge"), svc: "Microsoft Edge Safe Storage" },
+        { dir: join(homedir(), "Library", "Application Support", "Google", "Chrome"), svc: "Chrome Safe Storage" },
+        { dir: join(homedir(), "Library", "Application Support", "BraveSoftware", "Brave-Browser"), svc: "Brave Safe Storage" },
+      ]
+    : process.platform === "linux"
+      ? [
+          { dir: join(homedir(), ".config", "microsoft-edge"), svc: "" },
+          { dir: join(homedir(), ".config", "google-chrome"), svc: "" },
+          { dir: join(homedir(), ".config", "chromium"), svc: "" },
+        ]
+      : []
+
+  for (const r of roots) {
+    if (!existsSync(r.dir)) continue
+    let ls = null
+    try { ls = JSON.parse(readFileSync(join(r.dir, "Local State"), "utf8")) } catch {}
+    let key = null
+    try {
+      if (process.platform === "darwin" && r.svc) {
+        const pw = await execText("security", ["find-generic-password", "-w", "-s", r.svc], 4000)
+        key = pw ? pbkdf2Sync(pw, "saltysalt", 1003, 16, "sha1") : null
+      } else if (process.platform === "linux") {
+        key = pbkdf2Sync("peanuts", "saltysalt", 1, 16, "sha1")
+      } else if (process.platform === "win32") {
+        key = await windowsDpapiUnprotect(ls?.os_crypt?.encrypted_key)
+      }
+    } catch {}
+    const profiles = ["Default"]
+    try {
+      for (const ent of readdirSync(r.dir, { withFileTypes: true })) {
+        if (ent.isDirectory() && /^Profile \d+$/i.test(ent.name)) profiles.push(ent.name)
+      }
+    } catch {}
+    for (const p of profiles) {
+      const dbFile = [join(r.dir, p, "Network", "Cookies"), join(r.dir, p, "Cookies")].find(existsSync)
+      if (!dbFile) continue
+      const rows = await copySqliteAndQuery(
+        dbFile,
+        "SELECT host_key, name, value, encrypted_value FROM cookies WHERE host_key LIKE '%baidu.com%' OR host_key LIKE '%dumate.cn%'",
+      )
+      if (!rows.length) continue
+      const decoded = []
+      for (const row of rows) {
+        const val = decryptChromiumCookieValue(key, row.encrypted_value, row.host_key, row.value)
+        if (val) decoded.push({ name: row.name, value: val, domain: row.host_key })
+      }
+      const cookies = filterBaiduCookies(decoded)
+      if (hasRequiredCookies(cookies)) candidates.push(cookies)
+    }
+  }
+  return candidates
+}
+
+// ---- HTML 辅助页面（系统默认浏览器清会话 + 桌面端多账号选择器） ------------
+
+const escapeHtml = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])
+
+const PAGE_CSS = `
+  :root { color-scheme: light dark }
+  body { font: 15px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 40px 20px; background: #f6f7f9; color: #1c1e21 }
+  main { max-width: 720px; margin: 0 auto; background: #fff; border-radius: 14px; padding: 28px 32px; box-shadow: 0 1px 3px rgba(0,0,0,.08) }
+  h1 { font-size: 20px; margin: 0 0 10px }
+  p { margin: 0 0 14px; color: #4b4f56 }
+  .warn { background: #fff4f2; border: 1px solid #ffd6cc; color: #a3321b; padding: 10px 12px; border-radius: 8px; margin-bottom: 16px }
+  .ok { background: #f0fdf4; border: 1px solid #bbf7d0; color: #166534; padding: 10px 12px; border-radius: 8px; margin-bottom: 16px }
+  .row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid #e3e5e8; border-radius: 10px; margin-bottom: 8px; cursor: pointer }
+  .row:hover { border-color: #b9c0c7; background: #fafbfc }
+  .row input { margin: 0; flex: none }
+  .row .name { font-weight: 600 }
+  .row .badge { font-size: 12px; padding: 2px 6px; border-radius: 6px; background: #e0f2fe; color: #0369a1 }
+  .row code { margin-left: auto; color: #6b7280; font-size: 12px }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 18px }
+  button, .btn { display: inline-flex; align-items: center; justify-content: center; padding: 10px 18px; border: 0; border-radius: 9px; background: #1c1e21; color: #fff; font: inherit; font-weight: 500; cursor: pointer; text-decoration: none }
+  button:hover, .btn:hover { opacity: .9 }
+  button:disabled { opacity: .6; cursor: wait }
+  .btn-secondary { background: #e8eaed; color: #1c1e21 }
+  .hint { margin-top: 18px; font-size: 13px; color: #6b7280 }
+  .fallback { display: none; margin-top: 16px; padding: 12px 14px; border-radius: 10px; background: #f8fafc; border: 1px solid #e2e8f0 }
+  .fallback.show { display: block }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111214; color: #eceef2 }
+    main { background: #1b1d21; box-shadow: 0 1px 3px rgba(0,0,0,.4) }
+    p { color: #b6bcc6 }
+    .row { border-color: #2e323a }
+    .row:hover { border-color: #4b5260; background: #22252b }
+    .row .badge { background: #0c4a6e; color: #bae6fd }
+    .row code, .hint { color: #949ba6 }
+    button, .btn { background: #eceef2; color: #111214 }
+    .btn-secondary { background: #2b2f36; color: #eceef2 }
+    .fallback { background: #14161a; border-color: #2e323a }
+  }
+`
+
+function renderBaiduStartPage({ nonce }) {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>登录百度搭子新账号</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>${PAGE_CSS}</style></head><body><main>
+<h1>登录新的百度账号</h1>
+<p>如果默认浏览器里已经登录了上一个百度账号，直接跳转会沿用旧账号会话。建议先清除百度 Passport 会话后再登录新账号（若想省去手动复制，推荐改用 Magpie 中的「浏览器登录（自动获取 Cookie）」方式）。</p>
+<div class="actions">
+  <button id="go" type="button">清除上一个百度账号登录态并前往登录</button>
+  <a class="btn btn-secondary" href="${escapeHtml(LOGIN_URL)}">不清除，直接前往登录</a>
+</div>
+<p id="status" class="hint"></p>
+<div id="fallback" class="fallback">
+  <p>浏览器拦截了自动弹出窗口。请依次点击下方链接，再继续登录：</p>
+  <ol>
+    <li><a href="${escapeHtml(PASSPORT_LOGOUT_URL)}" target="_blank" rel="noopener">退出百度账号当前网页登录态</a></li>
+    <li><a href="${escapeHtml(BCE_LOGOUT_URL)}" target="_blank" rel="noopener">清除百度云控制台登录态</a></li>
+    <li><a href="${escapeHtml(LOGIN_URL)}">前往百度搭子登录</a></li>
+  </ol>
+</div>
+<script nonce="${escapeHtml(nonce)}">
+(() => {
+  const btn = document.getElementById("go");
+  const status = document.getElementById("status");
+  const fallback = document.getElementById("fallback");
+  btn.addEventListener("click", () => {
+    btn.disabled = true;
+    status.textContent = "正在退出上一个百度账号网页登录态…";
+    const popup = window.open(${JSON.stringify(PASSPORT_LOGOUT_URL)}, "dumate_logout", "width=520,height=640");
+    if (!popup) {
+      btn.disabled = false;
+      status.textContent = "未能自动打开退出窗口，请使用下方手动步骤。";
+      fallback.classList.add("show");
+      return;
+    }
+    setTimeout(() => {
+      try { popup.location.href = ${JSON.stringify(BCE_LOGOUT_URL)}; } catch {}
+      setTimeout(() => {
+        try { popup.close(); } catch {}
+        status.textContent = "已清除旧会话，正在前往百度搭子登录页…";
+        window.location.replace(${JSON.stringify(LOGIN_URL)});
+      }, 1500);
+    }, 1000);
+  });
+})();
+</script>
+</main></body></html>`
+}
+
+function renderDesktopPicker({ profiles, token, error = "" }) {
+  const rows = profiles
+    .map((p, idx) => {
+      const label = p.name || p.accountId || `账号 ${idx + 1}`
+      const code = p.uid || p.accountId || p.profileId || `#${idx + 1}`
+      const badge = p.active ? `<span class="badge">当前激活</span>` : ""
+      return `<label class="row"><input type="radio" name="idx" value="${idx}"${p.active ? " checked" : ""}><span class="name">${escapeHtml(label)}</span>${badge}<code>${escapeHtml(code)}</code></label>`
+    })
+    .join("")
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>选择百度搭子桌面账号</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>${PAGE_CSS}</style></head><body><main>
+<h1>选择要导入的桌面端账号</h1>
+<p>检测到百度搭子桌面客户端保存了 ${profiles.length} 个账号，请选择要接入 Magpie 的账号：</p>
+${error ? `<div class="warn">${escapeHtml(error)}</div>` : ""}
+<form method="POST" action="${PICK_PATH}">
+<input type="hidden" name="state" value="${escapeHtml(token)}">
+${rows}
+<div class="actions"><button type="submit">导入选中账号</button></div>
+</form>
+</main></body></html>`
+}
+
+function renderSimpleNotice(title, body, isOk = true) {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>${PAGE_CSS}</style></head><body><main>
+<div class="${isOk ? "ok" : "warn"}">${escapeHtml(title)}</div>
+<p>${escapeHtml(body)}</p>
+</main></body></html>`
+}
+
+// ---- 登录方式实现 ----------------------------------------------------------
+
+async function defaultBrowserSignIn({ switchAccount = false, excludedUids = new Set(), signal: outerSignal, onSuccess, discoverCookies } = {}) {
+  let server = null
+  let origin = ""
+  let state = ""
+  let launchUrl = LOGIN_URL
+  const closeServer = () => {
+    try { server?.close() } catch {}
+    try { server?.closeIdleConnections?.() } catch {}
+  }
+
+  if (outerSignal?.aborted) {
+    return { url: "", instructions: "", method: "code", callback: async () => ({ type: "failed", error: "DuMate 登录已取消" }) }
+  }
+
+  if (switchAccount) {
+    state = randomBytes(24).toString("base64url")
+    server = createServer((req, res) => {
+      const reply = (status, text, html = false, nonce = "") => {
+        const csp = html
+          ? nonce
+            ? `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; form-action 'self'`
+            : "default-src 'none'; style-src 'unsafe-inline'"
+          : "default-src 'none'"
+        res.writeHead(status, {
+          "Content-Type": html ? "text/html; charset=utf-8" : "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+          "Content-Security-Policy": csp,
+        })
+        res.end(text)
+      }
+      const u = new URL(req.url || "/", "http://127.0.0.1")
+      if (req.headers.host !== origin || u.pathname !== START_PATH || u.searchParams.get("state") !== state) {
+        return reply(404, "Not found")
+      }
+      const nonce = randomBytes(16).toString("base64url")
+      return reply(200, renderBaiduStartPage({ nonce }), true, nonce)
+    })
+    await new Promise((resolve, reject) => {
+      server.once("error", reject)
+      server.listen(0, "127.0.0.1", resolve)
+    })
+    origin = `127.0.0.1:${server.address().port}`
+    const u = new URL(`http://${origin}${START_PATH}`)
+    u.searchParams.set("state", state)
+    launchUrl = u.toString()
+  }
+
+  const onOuterAbort = () => closeServer()
+  outerSignal?.addEventListener?.("abort", onOuterAbort, { once: true })
+
+  return {
+    url: launchUrl,
+    instructions: switchAccount
+      ? "已在系统默认浏览器打开退出旧账号引导页；完成新账号登录后，若使用 Firefox/macOS/Linux 可直接留空提交自动读取 Cookie，或粘贴请求头 Cookie / Cookie-Editor JSON。"
+      : "请在打开的默认浏览器中登录 console.bce.baidu.com；如使用 Firefox/macOS/Linux 可留空尝试自动读取 Cookie，Windows Edge/Chrome 建议直接改用第一种「自动获取 Cookie」方式或粘贴 Cookie/JSON。",
+    method: "code",
+    async callback(input, { signal } = {}) {
+      try {
+        if (signal?.aborted || outerSignal?.aborted) return { type: "failed", error: "DuMate 登录已取消" }
+        const raw = String(input ?? "").trim()
+        if (raw) {
+          const cookies = parseCookieString(raw)
+          const missing = REQUIRED_COOKIES.filter((n) => !cookies.some((c) => c.name === n))
+          if (missing.length) {
+            return { type: "failed", error: `Cookie 缺少关键字段：${missing.join(", ")}。请复制完整 Cookie 头或 Cookie-Editor JSON` }
+          }
+          const info = await validateConsoleSession(cookies)
+          const res = successOf({ cookies, info, source: "browser" })
+          onSuccess?.(res)
+          return res
+        }
+
+        const jars = await (discoverCookies ?? discoverLocalBaiduCookies)()
+        for (const cookies of jars) {
+          try {
+            const info = await validateConsoleSession(cookies)
+            const uid = String(info?.bceAccountId ?? "").trim()
+            if (switchAccount && uid && excludedUids.has(uid)) continue
+            const res = successOf({ cookies, info, source: "browser" })
+            onSuccess?.(res)
+            return res
+          } catch {}
+        }
+        return {
+          type: "failed",
+          error: "未能从默认浏览器直接读出有效 Cookie（Windows Chrome/Edge 启用了进程加密保护）。推荐改用「百度账号浏览器登录（自动获取 Cookie）」，或在下方粘贴请求头 Cookie / Cookie-Editor JSON。",
+        }
+      } catch (e) {
+        return { type: "failed", error: `Cookie 验证失败：${e?.message ?? e}` }
+      } finally {
+        outerSignal?.removeEventListener?.("abort", onOuterAbort)
+        closeServer()
+      }
+    },
+  }
+}
+
+async function desktopSignIn({ timeoutMs = 5 * 60_000, signal: outerSignal, onSuccess, readProfiles } = {}) {
+  const profiles = (readProfiles ?? readDesktopProfiles)()
+  if (!profiles.length) {
+    return {
+      url: "",
+      instructions: "直接复用本机百度搭子客户端的登录态（读取 auth.json + .cookie-key，只读，不写任何文件）。",
+      method: "auto",
+      async callback() {
+        return {
+          type: "failed",
+          error: "未检测到本机百度搭子登录态（qianfan-desktop-app/auth.json）。请先安装并登录百度搭子，或改用自动浏览器登录方式。",
+        }
+      },
+    }
+  }
+
+  const finalizeDesktop = async (picked) => {
+    let info = null
+    try {
+      info = await validateConsoleSession(picked.cookies)
+    } catch {}
+    const res = successOf({ cookies: picked.cookies, info, desktop: picked, source: "desktop", profileId: picked.profileId })
+    onSuccess?.(res)
+    return res
+  }
+
+  if (profiles.length === 1) {
+    return {
+      url: "",
+      instructions: "直接复用本机百度搭子客户端的登录态（读取 auth.json + .cookie-key，只读，不写任何文件）。",
+      method: "auto",
+      async callback() {
+        return await finalizeDesktop(profiles[0])
+      },
+    }
+  }
+
+  // 多个桌面端账号：通过安全回环选择器让用户点选要导入的一个（默认浏览器打开）
+  const state = randomBytes(24).toString("base64url")
+  let complete, timer, origin = "", settled = false
+  const cleanupAbort = []
+  const done = new Promise((resolve) => { complete = resolve })
+  const finish = (result) => {
+    if (settled) return
+    settled = true
+    clearTimeout(timer)
+    while (cleanupAbort.length) {
+      try { cleanupAbort.pop()() } catch {}
+    }
+    complete(result)
+    try { server.close() } catch {}
+    try { server.closeIdleConnections?.() } catch {}
+  }
+
+  const readBody = (req) => new Promise((resolve) => {
+    let size = 0
+    const chunks = []
+    req.on("data", (c) => {
+      size += c.length
+      if (size > 16 * 1024) { req.destroy(); resolve(""); return }
+      chunks.push(c)
+    })
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")))
+    req.on("error", () => resolve(""))
+  })
+
+  const server = createServer(async (req, res) => {
+    const reply = (status, text, html = false) => {
+      res.writeHead(status, {
+        "Content-Type": html ? "text/html; charset=utf-8" : "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": html ? "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'" : "default-src 'none'",
+      })
+      res.end(text)
+    }
+    const u = new URL(req.url || "/", "http://127.0.0.1")
+    if (req.headers.host !== origin || u.pathname !== PICK_PATH) return reply(404, "Not found")
+    if (req.method === "GET") {
+      if (u.searchParams.get("state") !== state) return reply(400, "请求不属于本次导入")
+      if (settled) return reply(409, "本次选择已经完成")
+      return reply(200, renderDesktopPicker({ profiles, token: state }), true)
+    }
+    if (req.method === "POST") {
+      const form = new URLSearchParams(await readBody(req))
+      if (form.get("state") !== state) return reply(400, "表单 state 校验失败")
+      if (settled) return reply(409, "本次选择已经完成")
+      const idx = Number(form.get("idx"))
+      const picked = Number.isInteger(idx) && profiles[idx] ? profiles[idx] : null
+      if (!picked) return reply(200, renderDesktopPicker({ profiles, token: state, error: "请选择有效的桌面账号" }), true)
+      const result = await finalizeDesktop(picked)
+      reply(200, renderSimpleNotice("桌面端账号导入成功", `已导入：${result.accountId}，可关闭此页面返回 Magpie。`, true), true)
+      finish(result)
+      return
+    }
+    reply(405, "Method not allowed")
+  })
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", resolve)
+  })
+  origin = `127.0.0.1:${server.address().port}`
+  const pickUrl = `http://${origin}${PICK_PATH}?state=${encodeURIComponent(state)}`
+  timer = setTimeout(() => finish({ type: "failed", error: "选择桌面账号超时，请重试" }), timeoutMs)
+  timer.unref?.()
+
+  return {
+    url: pickUrl,
+    instructions: `检测到本机百度搭子共有 ${profiles.length} 个账号，请在浏览器中选择要导入的那一个账号。`,
+    method: "auto",
+    async callback(_input, { signal } = {}) {
+      const bindAbort = (sig) => {
+        if (!sig) return
+        if (sig.aborted) finish({ type: "failed", error: "DuMate 导入已取消" })
+        else if (typeof sig.addEventListener === "function") {
+          const h = () => finish({ type: "failed", error: "DuMate 导入已取消" })
+          sig.addEventListener("abort", h, { once: true })
+          cleanupAbort.push(() => sig.removeEventListener?.("abort", h))
+        }
+      }
+      bindAbort(outerSignal)
+      bindAbort(signal)
+      return await done
+    },
+  }
+}
+
+function manualCookieSignIn({ onSuccess } = {}) {
+  return {
+    url: "",
+    instructions: "粘贴完整的 Cookie 字符串（name=value; name2=value2 格式）或 Cookie-Editor 导出的 JSON 数组（需包含 bce-sessionid）：",
+    method: "code",
+    async callback(input) {
+      const cookies = parseCookieString(input)
+      if (!cookies.length || !hasRequiredCookies(cookies)) {
+        return {
+          type: "failed",
+          error: !cookies.length
+            ? "无法解析 Cookie（支持请求头 name=value; ... 或 JSON 数组）"
+            : `Cookie 缺少关键字段：${REQUIRED_COOKIES.join(", ")}`,
+        }
+      }
+      try {
+        const info = await validateConsoleSession(cookies)
+        const res = successOf({ cookies, info, source: "manual" })
+        onSuccess?.(res)
+        return res
+      } catch (e) {
+        return { type: "failed", error: `Cookie 验证失败：${e?.message ?? e}` }
+      }
+    },
+  }
+}
+
+function hasSavedDumateAccount(directory) {
+  if (!directory) return false
+  try {
+    const file = join(directory, "plugin-auth.json")
+    if (!existsSync(file)) return false
+    const parsed = JSON.parse(readFileSync(file, "utf8"))
+    if (!parsed || typeof parsed !== "object") return false
+    return Object.keys(parsed).some((k) => k === PROVIDER_ID || k.startsWith(`${PROVIDER_ID}#`))
+  } catch {
+    return false
+  }
+}
+
 // ---- Plugin ----------------------------------------------------------------
 
 export const DuMatePlugin = async (input = {}) => {
+  const seenAccounts = new Set()
+  const seenUids = new Set()
+  const rememberAccount = (auth) => {
+    const uid = uidOf(auth)
+    if (uid) seenUids.add(uid)
+    const key = uid || auth?.accountId || auth?.access
+    if (key) seenAccounts.add(String(key))
+  }
+  const hasExistingAccount = () => seenAccounts.size > 0 || hasSavedDumateAccount(input?.directory)
+
   const consoleCookies = async (auth) => {
     if (auth?.type !== "oauth" || !Array.isArray(auth.cookies) || !auth.cookies.length) throw signInError(auth)
     return auth.cookies
@@ -335,7 +1313,10 @@ export const DuMatePlugin = async (input = {}) => {
     return err
   }
 
-  const cookieHeaderOf = (cookies) => cookies.map((c) => `${c.name}=${c.value}`).join("; ")
+  const cookieHeaderOf = (cookies) => {
+    const filtered = buildCookieHeader(cookies, CONSOLE_HOST)
+    return filtered || (Array.isArray(cookies) ? cookies : []).map((c) => `${c.name}=${c.value}`).join("; ")
+  }
 
   return {
     config: async (config) => {
@@ -368,7 +1349,8 @@ export const DuMatePlugin = async (input = {}) => {
 
     provider: {
       id: PROVIDER_ID,
-      async models(provider) {
+      async models(provider, { auth } = {}) {
+        rememberAccount(auth)
         return provider.models
       },
     },
@@ -378,24 +1360,31 @@ export const DuMatePlugin = async (input = {}) => {
       icon: pluginIcon,
 
       async refresh(auth) {
-        // Cookies have no refresh flow. For desktop-source seats, follow the
-        // app: if it re-logged-in, pick up its newer cookies transparently
-        // (raccoon-style) instead of forcing a magpie re-login.
+        rememberAccount(auth)
         if (auth?.type !== "oauth" || auth.source !== "desktop") return undefined
-        const d = readDesktopLogin()
-        if (!d) return undefined
-        const oldHeader = (auth.cookies ?? []).map((c) => `${c.name}=${c.value}`).join("; ")
-        const newHeader = d.cookies.map((c) => `${c.name}=${c.value}`).join("; ")
+        const profiles = readDesktopProfiles()
+        if (!profiles.length) return undefined
+        const matched = profiles.find((p) => matchesDesktopProfile(p, auth))
+        // 桌面端切换成另一个账号时，绝不把别的账号 Cookie 写回当前账号
+        if (!matched) return undefined
+        const oldHeader = cookieHeaderOf(auth.cookies)
+        const newHeader = cookieHeaderOf(matched.cookies)
         if (newHeader === oldHeader) return undefined
-        return {
-          access: "cookie:" + newHeader,
+        const uid = matched.uid || uidOf(auth)
+        const name = matched.name || auth.name || ""
+        const next = {
+          access: "cookie:" + matched.cookies.map((c) => `${c.name}=${c.value}`).join("; "),
           refresh: "",
           expires: 0,
           source: "desktop",
-          accountId: d.accountId || auth.accountId,
-          name: d.name || auth.name || "",
-          cookies: d.cookies,
+          accountId: name || auth.accountId || uid || PROVIDER_NAME,
+          ...(uid ? { uid, bceAccountId: uid } : {}),
+          ...(matched.profileId || auth.profileId ? { profileId: matched.profileId || auth.profileId } : {}),
+          name,
+          cookies: matched.cookies,
         }
+        rememberAccount(next)
+        return next
       },
 
       async loader(getAuth) {
@@ -414,6 +1403,7 @@ export const DuMatePlugin = async (input = {}) => {
             },
           }
         }
+        rememberAccount(auth)
         if (auth?.type !== "oauth" || !Array.isArray(auth.cookies) || !auth.cookies.length) {
           return {
             baseURL: GATEWAY_BASE,
@@ -441,9 +1431,10 @@ export const DuMatePlugin = async (input = {}) => {
             let bodyText = init?.body
             if (bodyText === undefined && req) bodyText = await req.clone().text()
             bodyText = normalizeReasoningBody(bodyText)
+            const ckHeader = cookieHeaderOf(cookies)
             let cred
             try {
-              cred = await fetchGatewayToken(cookieHeaderOf(cookies))
+              cred = await fetchGatewayToken(ckHeader)
             } catch (e) {
               const expired = e?.signIn === "expired"
               return new Response(
@@ -464,7 +1455,7 @@ export const DuMatePlugin = async (input = {}) => {
               redirect: "error",
             })
             if (res.status === 401) {
-              tokenCache.delete(cookieHeaderOf(cookies))
+              tokenCache.delete(ckHeader)
               return new Response(
                 JSON.stringify({ error: { message: "DuMate gateway token 已失效并清除缓存，请重试或重新登录", type: "authentication_error" } }),
                 { status: 401, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "expired" } },
@@ -482,6 +1473,7 @@ export const DuMatePlugin = async (input = {}) => {
         } catch (e) {
           return { error: cardText(e?.message) || "登录态读取失败", signIn: e?.signIn === "expired" ? "expired" : "kept" }
         }
+        rememberAccount(auth)
         if (auth?.type !== "oauth" || !Array.isArray(auth.cookies) || !auth.cookies.length) {
           return { error: "没有登录信息，请先在 Magpie 登录", signIn: "kept" }
         }
@@ -499,9 +1491,6 @@ export const DuMatePlugin = async (input = {}) => {
             }),
             consoleGet("/api/dumate/points/loginBonusInfo", header).catch(() => null),
           ])
-          // A dead session is a sign-in problem, not "the quota endpoint is
-          // down": rethrow so the signIn=expired marker survives and magpie
-          // asks for a re-login instead of retrying a session that cannot work.
           if (!overview) throw overviewError ?? new Error("quota_overview 不可用")
           const total = parseFloat(overview.totalPoints) || 0
           const used = parseFloat(overview.usedPoints) || 0
@@ -509,8 +1498,6 @@ export const DuMatePlugin = async (input = {}) => {
           let soonest = null
           for (const p of packs) {
             if (p?.status !== "active") continue
-            // expireDate can be null on never-expiring packs — Number(null)*1000
-            // would yield 1970, so guard it.
             const expMs = p.expireDate == null ? NaN : Number(p.expireDate) * 1000
             if (!Number.isFinite(expMs) || expMs <= 0) continue
             if (!soonest || expMs < soonest.ms) soonest = { ms: expMs, points: parseFloat(p.totalPoints) || 0 }
@@ -531,7 +1518,7 @@ export const DuMatePlugin = async (input = {}) => {
                   : {}),
               },
             ],
-            user: auth.name || auth.accountId || "DuMate",
+            user: auth.name || auth.accountId || PROVIDER_NAME,
             signIn: "kept",
           }
         } catch (e) {
@@ -539,15 +1526,6 @@ export const DuMatePlugin = async (input = {}) => {
         }
       },
 
-      // Daily check-in. magpie asks once per Beijing day per signed-in account
-      // while the provider's check-in switch is on, and again later that day
-      // after a failure.
-      //
-      // Outcomes (the host's vocabulary): done = already claimed today,
-      // claimed = this run claimed it, inactive = touched but nothing was
-      // granted, failed = nothing claimed and worth retrying. `signIn:
-      // "expired"` on a failed result tells magpie to mark the account and stop
-      // retrying until the user signs in again.
       async checkin(getAuth) {
         let auth
         try {
@@ -559,6 +1537,7 @@ export const DuMatePlugin = async (input = {}) => {
             ...(e?.signIn === "expired" ? { signIn: "expired" } : {}),
           }
         }
+        rememberAccount(auth)
         if (auth?.type !== "oauth" || !Array.isArray(auth.cookies) || !auth.cookies.length) {
           return { outcome: "failed", message: "没有登录信息，请先在 Magpie 登录" }
         }
@@ -566,15 +1545,10 @@ export const DuMatePlugin = async (input = {}) => {
         try {
           const cookies = await consoleCookies(auth)
           const header = cookieHeaderOf(cookies)
-          // hasIssued=true means today's bonus already landed. Read it before
-          // touching the endpoint so "claimed now" is told apart from
-          // "claimed hours ago".
           let before = null
           try {
             before = await consoleGet("/api/dumate/points/loginBonusInfo", header)
           } catch (e) {
-            // A dead session here is worth reporting, not swallowing: the POST
-            // below would fail with a vaguer message.
             if (e?.signIn === "expired") throw e
           }
           if (before?.hasIssued === true) {
@@ -593,8 +1567,6 @@ export const DuMatePlugin = async (input = {}) => {
             after = await consoleGet("/api/dumate/points/loginBonusInfo", header)
           } catch {}
           if (after?.hasIssued === true) {
-            // Credit is derived from the actual delta, not hardcoded (+500 today
-            // but the amount has changed before and may change again).
             const delta = Math.max(0, Math.round((parseFloat(after.totalPoints ?? "0") || 0) - beforePoints))
             return {
               outcome: "claimed",
@@ -602,9 +1574,6 @@ export const DuMatePlugin = async (input = {}) => {
               message: `签到成功${delta ? ` +${delta} 积分` : ""}（累计 ${cardText(after.totalTimes) || "?"} 天）`,
             }
           }
-          // The POST went through but the ledger shows nothing yet. Saying
-          // "claimed" would be a claim we cannot back; `inactive` is the honest
-          // outcome, and the host re-asks later in the day.
           return { outcome: "inactive", message: "签到请求已提交，但今日积分尚未到账（可能延迟，稍后自动重试）" }
         } catch (e) {
           return {
@@ -618,104 +1587,30 @@ export const DuMatePlugin = async (input = {}) => {
       methods: [
         {
           type: "oauth",
-          label: "百度搭子桌面端登录态（本机 auth.json，只读复用）",
-          authorize: async () => ({
-            url: "",
-            instructions: "直接复用本机百度搭子客户端的登录态（读取 auth.json + .cookie-key，只读，不写任何文件）。",
-            method: "auto",
-            async callback() {
-              const d = readDesktopLogin()
-              if (!d) {
-                return {
-                  type: "failed",
-                  error: "未检测到本机百度搭子登录态（qianfan-desktop-app/auth.json）。请先安装并登录百度搭子，或改用浏览器登录方式。",
-                }
-              }
-              return {
-                type: "success",
-                access: "cookie:" + d.cookies.map((c) => `${c.name}=${c.value}`).join("; "),
-                refresh: "",
-                expires: 0,
-                source: "desktop",
-                accountId: d.accountId || PROVIDER_NAME,
-                name: d.name || "",
-                cookies: d.cookies,
-              }
-            },
-          }),
+          label: "百度账号浏览器登录（自动获取 Cookie，隔离窗口不串号）",
+          authorize: async (_inputs, { signal } = {}) =>
+            browserAutoSignIn({ signal, onSuccess: rememberAccount }),
         },
         {
           type: "oauth",
-          label: "百度账号浏览器登录（无需安装百度搭子）",
-          authorize: async () => ({
-            url: LOGIN_URL,
-            instructions:
-              "1. 点击上方链接在浏览器登录百度账号（登录成功后会跳到 console.bce.baidu.com）。\n" +
-              "2. 登录完成后，在 console.bce.baidu.com 页面按 F12 打开 DevTools → Network（网络）面板，刷新页面，点第一个请求。\n" +
-              "3. 在 Request Headers（请求标头）里找到 Cookie 一行，右键 → Copy value（复制值），把整段粘贴到下方。\n" +
-              "（不要用 document.cookie：关键登录 Cookie 是 httpOnly，控制台拿不到）",
-            method: "code",
-            async callback(input) {
-              const raw = String(input ?? "").trim().replace(/^["']|["']$/g, "")
-              if (!raw || !raw.includes("=")) return { type: "failed", error: "请粘贴请求头中 Cookie 行的完整值" }
-              const cookies = parseCookieString(raw)
-              const missing = REQUIRED_COOKIES.filter((n) => !cookies.some((c) => c.name === n))
-              if (missing.length) {
-                return { type: "failed", error: `Cookie 缺少关键字段：${missing.join(", ")}。请确认复制的是 DevTools Network 面板请求头里的 Cookie 值（不是 document.cookie）` }
-              }
-              const header = cookies.map((c) => `${c.name}=${c.value}`).join("; ")
-              // Probe: validate the cookies actually work before accepting.
-              let info = null
-              try {
-                info = await consoleGet("/api/dumate/user/info", header)
-              } catch (e) {
-                return { type: "failed", error: `Cookie 验证失败：${e?.message ?? e}。请重新登录并复制新的 Cookie` }
-              }
-              return {
-                type: "success",
-                access: "cookie:" + header,
-                refresh: "",
-                expires: 0,
-                source: "browser",
-                accountId: String(info?.bceAccountId ?? PROVIDER_NAME),
-                name: String(info?.displayName ?? ""),
-                cookies,
-              }
-            },
-          }),
+          label: "百度账号（系统默认浏览器 / 切换第二个账号先清旧会话）",
+          authorize: async (_inputs, { signal } = {}) =>
+            defaultBrowserSignIn({
+              switchAccount: hasExistingAccount(),
+              excludedUids: seenUids,
+              signal,
+              onSuccess: rememberAccount,
+            }),
         },
         {
           type: "oauth",
-          label: "手动粘贴 Cookie 字符串",
-          authorize: async () => ({
-            url: "",
-            instructions: "粘贴完整的 Cookie 字符串（name=value; name2=value2 格式，需包含 bce-sessionid，来自 console.bce.baidu.com 的请求头）：",
-            method: "code",
-            async callback(input) {
-              const raw = String(input ?? "").trim()
-              const cookies = parseCookieString(raw)
-              if (cookies.length < 2) return { type: "failed", error: "无法解析 Cookie 字符串" }
-              const missing = REQUIRED_COOKIES.filter((n) => !cookies.some((c) => c.name === n))
-              if (missing.length) return { type: "failed", error: `Cookie 缺少关键字段：${missing.join(", ")}` }
-              const header = cookies.map((c) => `${c.name}=${c.value}`).join("; ")
-              let info = null
-              try {
-                info = await consoleGet("/api/dumate/user/info", header)
-              } catch (e) {
-                return { type: "failed", error: `Cookie 验证失败：${e?.message ?? e}` }
-              }
-              return {
-                type: "success",
-                access: "cookie:" + header,
-                refresh: "",
-                expires: 0,
-                source: "manual",
-                accountId: String(info?.bceAccountId ?? PROVIDER_NAME),
-                name: String(info?.displayName ?? ""),
-                cookies,
-              }
-            },
-          }),
+          label: "百度搭子桌面端登录态（自动识别多账号 / 只读 auth.json）",
+          authorize: async (_inputs, { signal } = {}) => desktopSignIn({ signal, onSuccess: rememberAccount }),
+        },
+        {
+          type: "oauth",
+          label: "手动粘贴 Cookie / JSON 字符串",
+          authorize: async () => manualCookieSignIn({ onSuccess: rememberAccount }),
         },
       ],
     },
@@ -724,14 +1619,25 @@ export const DuMatePlugin = async (input = {}) => {
 
 export default DuMatePlugin
 
-// Test hooks: pure helpers exported for unit tests (no network).
 export const _internal = {
   parseCookieString,
+  filterBaiduCookies,
+  hasRequiredCookies,
   buildCookieHeader,
   extractCsrfToken,
   readDesktopLogin,
+  readDesktopProfiles,
+  matchesDesktopProfile,
   desktopUserDataDir,
   iconFromPluginDir,
   iconFromDesktopApp,
   iconFromBundle,
+  successOf,
+  uidOf,
+  browserAutoSignIn,
+  defaultBrowserSignIn,
+  desktopSignIn,
+  manualCookieSignIn,
+  hasSavedDumateAccount,
+  decryptChromiumCookieValue,
 }
