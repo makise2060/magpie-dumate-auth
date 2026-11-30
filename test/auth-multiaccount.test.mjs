@@ -10,6 +10,7 @@ import { loadModels } from "../models.mjs"
 const {
   parseCookieString,
   filterBaiduCookies,
+  hasRequiredCookies,
   readDesktopProfiles,
   matchesDesktopProfile,
   browserAutoSignIn,
@@ -347,4 +348,78 @@ test("manualCookieSignIn & models.mjs & decryptChromiumCookieValue：支持 Cook
   assert.equal(decryptChromiumCookieValue(mk, Buffer.from("v20xxxx"), host, "", "win32"), "")
   assert.equal(matchesDesktopProfile({ profileId: "p1", uid: "u1" }, { profileId: "p1", uid: "u1" }), true)
   assert.equal(matchesDesktopProfile({ profileId: "p2", uid: "u2" }, { profileId: "p1", uid: "u1" }), false)
+})
+
+test("browserAutoSignIn & manualCookieSignIn：支持 bce-long-term-sessionid、非阻塞 authorize、302/瞬态失败可重试且合入 Set-Cookie", async () => {
+  assert.equal(hasRequiredCookies([{ name: "bce-long-term-sessionid", value: "lt-1", domain: ".bce.baidu.com" }]), true)
+  assert.equal(hasRequiredCookies([{ name: "BDUSS", value: "bd-1", domain: ".baidu.com" }]), false)
+
+  // authorize() 不能阻塞等待浏览器冷启动；同时 launchBrowser 仍收到登录 URL
+  let launchResolved = false
+  let launchedUrl = ""
+  let closed = false
+  const session = await browserAutoSignIn({
+    pollIntervalMs: 10,
+    probeRetryMs: 25,
+    launchBrowser: async (url) => {
+      launchedUrl = url
+      await new Promise((r) => setTimeout(r, 80))
+      launchResolved = true
+      return {
+        isClosed: () => false,
+        readCookies: async () => [
+          { name: "BDUSS", value: "bd-lt", domain: ".baidu.com" },
+          { name: "bce-long-term-sessionid", value: "lt-sess-99", domain: ".bce.baidu.com" },
+          { name: "bce-user-info", value: "u99", domain: ".bce.baidu.com" },
+        ],
+        close: async () => { closed = true },
+      }
+    },
+  })
+  assert.equal(launchResolved, false, "authorize() 应立即返回而不是同步卡等浏览器就绪")
+  assert.equal(session.opened, true)
+  assert.equal(session.url, "")
+  assert.match(launchedUrl, /^https:\/\/login\.bce\.baidu\.com\/\?from=oa_dumate&redirect=/)
+
+  // 第一次 /api/dumate/user/info 返回 302（模拟刚回跳会话未就绪），随后重试必须再次探测同一组 Cookie 并成功
+  let userInfoCalls = 0
+  await withMockFetch([
+    [/\/api\/dumate\/user\/info/, (_url, init) => {
+      userInfoCalls++
+      assert.match(init.headers.Cookie, /bce-long-term-sessionid=lt-sess-99/)
+      if (userInfoCalls === 1) {
+        return new Response("", { status: 302, headers: { Location: "https://login.bce.baidu.com" } })
+      }
+      const headers = new Headers({ "Content-Type": "application/json" })
+      headers.append("Set-Cookie", "bce-sessionid=issued-short; Domain=.bce.baidu.com; Path=/; HttpOnly")
+      return new Response(JSON.stringify({
+        code: 0,
+        success: true,
+        result: { bceAccountId: "bce-lt-99", displayName: "长效搭子" },
+      }), { status: 200, headers })
+    }],
+  ], async () => {
+    const res = await session.callback()
+    assert.equal(userInfoCalls, 2)
+    assert.equal(res.type, "success")
+    assert.equal(res.uid, "bce-lt-99")
+    assert.equal(res.accountId, "长效搭子")
+    assert.ok(res.cookies.some((c) => c.name === "bce-long-term-sessionid" && c.value === "lt-sess-99"))
+    assert.ok(res.cookies.some((c) => c.name === "bce-sessionid" && c.value === "issued-short"))
+    assert.equal(closed, true)
+  })
+
+  // 验证手填 Cookie 也同样放行 bce-long-term-sessionid
+  await withMockFetch([
+    [/\/api\/dumate\/user\/info/, () => Response.json({
+      code: 0,
+      success: true,
+      result: { bceAccountId: "bce-lt-manual", displayName: "手填长效" },
+    })],
+  ], async () => {
+    const m = await manualCookieSignIn()
+    const ok = await m.callback("Cookie: bce-long-term-sessionid=lt-m; bce-user-info=um")
+    assert.equal(ok.type, "success")
+    assert.equal(ok.uid, "bce-lt-manual")
+  })
 })

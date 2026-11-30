@@ -27,9 +27,9 @@ const PROVIDER_NAME = "百度搭子Dumate"
 
 const CONSOLE_BASE = "https://console.bce.baidu.com"
 const CONSOLE_HOST = "console.bce.baidu.com"
-const LOGIN_URL = "https://login.bce.baidu.com/?from=oa_dumate&redirect=https%3A%2F%2Fconsole.bce.baidu.com%2F"
+const LOGIN_URL = "https://login.bce.baidu.com/?from=oa_dumate&redirect=https%3A%2F%2Fconsole.bce.baidu.com%2Fdumate"
 const PASSPORT_LOGOUT_URL = `https://passport.baidu.com/?logout&tpl=bceplat&u=${encodeURIComponent(LOGIN_URL)}`
-const BCE_LOGOUT_URL = `https://login.bce.baidu.com/logout?redirect=${encodeURIComponent(`${CONSOLE_BASE}/`)}`
+const BCE_LOGOUT_URL = `https://login.bce.baidu.com/logout?redirect=${encodeURIComponent(`${CONSOLE_BASE}/dumate`)}`
 const GATEWAY_BASE = "https://dumate-svc.baidu.com/gateway/apis/v1"
 
 const START_PATH = "/oauth/start"
@@ -38,7 +38,8 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DuMate/1.0.82 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36"
 
 const TOKEN_TTL_MS = 60 * 60 * 1000 // refresh token hourly; server gives ~14h
-const REQUIRED_COOKIES = ["bce-sessionid"]
+const SESSION_COOKIE_NAMES = ["bce-sessionid", "bce-long-term-sessionid"]
+const SESSION_COOKIE_HINT = "bce-sessionid 或 bce-long-term-sessionid"
 const ALLOWED_COOKIE_DOMAINS = ["baidu.com", "bce.baidu.com", "dumate.cn"]
 const EXPIRED_API_CODES = new Set([10001, 10006])
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -289,7 +290,38 @@ function filterBaiduCookies(rawCookies, nowMs = Date.now()) {
 }
 
 function hasRequiredCookies(cookies) {
-  return REQUIRED_COOKIES.every((n) => (Array.isArray(cookies) ? cookies : []).some((c) => c?.name === n && c?.value))
+  const list = Array.isArray(cookies) ? cookies : []
+  return SESSION_COOKIE_NAMES.some((n) => list.some((c) => c?.name === n && c?.value))
+}
+
+function parseSetCookieHeaders(headers) {
+  const rawList = typeof headers?.getSetCookie === "function" ? headers.getSetCookie() : []
+  if (!Array.isArray(rawList) || !rawList.length) return []
+  const out = []
+  for (const line of rawList) {
+    const parts = String(line ?? "").split(";")
+    const kv = parts[0] ?? ""
+    const eq = kv.indexOf("=")
+    if (eq <= 0) continue
+    const name = kv.slice(0, eq).trim()
+    let value = kv.slice(eq + 1).trim()
+    if (!name || !value) continue
+    if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1)
+    let domain = ".bce.baidu.com"
+    for (const attr of parts.slice(1)) {
+      const m = /^\s*domain\s*=\s*(.+)\s*$/i.exec(attr)
+      if (m && m[1]) { domain = m[1].trim(); break }
+    }
+    out.push({ name, value, domain })
+  }
+  return filterBaiduCookies(out)
+}
+
+function mergeCookies(baseCookies, extraCookies) {
+  const base = Array.isArray(baseCookies) ? baseCookies : []
+  const extra = Array.isArray(extraCookies) ? extraCookies : []
+  if (!extra.length) return base
+  return filterBaiduCookies([...extra, ...base])
 }
 
 function uidOf(a) {
@@ -360,17 +392,13 @@ function htmlSignInError() {
   return err
 }
 
-async function consoleGet(path, cookieStr) {
+async function consoleRequest(path, init) {
   const res = await fetch(`${CONSOLE_BASE}${path}`, {
-    headers: {
-      Cookie: cookieStr,
-      "User-Agent": UA,
-      Accept: "application/json",
-      Referer: `${CONSOLE_BASE}/`,
-    },
     redirect: "error",
     signal: AbortSignal.timeout(20_000),
+    ...init,
   })
+  if (res.status >= 300 && res.status < 400) throw htmlSignInError()
   const text = await res.text()
   let payload = null
   try { payload = JSON.parse(text) } catch {}
@@ -380,13 +408,25 @@ async function consoleGet(path, cookieStr) {
   }
   if (!res.ok) throw new Error(`DuMate console HTTP ${res.status}`)
   if (payload?.code !== 0 || payload?.success === false) throw consoleError(payload, `code=${payload?.code}`)
-  return payload?.result
+  return { result: payload?.result, setCookies: parseSetCookieHeaders(res.headers) }
+}
+
+async function consoleGet(path, cookieStr) {
+  const { result } = await consoleRequest(path, {
+    headers: {
+      Cookie: cookieStr,
+      "User-Agent": UA,
+      Accept: "application/json",
+      Referer: `${CONSOLE_BASE}/`,
+    },
+  })
+  return result
 }
 
 async function consolePost(path, body, cookies) {
   const cookieStr = buildCookieHeader(cookies, CONSOLE_HOST)
   const csrftoken = extractCsrfToken(cookies, CONSOLE_HOST)
-  const res = await fetch(`${CONSOLE_BASE}${path}`, {
+  const { result } = await consoleRequest(path, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -399,24 +439,22 @@ async function consolePost(path, body, cookies) {
       Accept: "application/json",
     },
     body: JSON.stringify(body ?? {}),
-    redirect: "error",
-    signal: AbortSignal.timeout(20_000),
   })
-  const text = await res.text()
-  let payload = null
-  try { payload = JSON.parse(text) } catch {}
-  if (payload === null || typeof payload !== "object") {
-    if (/登录|login|<!DOCTYPE|<html/i.test(text.slice(0, 500))) throw htmlSignInError()
-    throw new Error(`DuMate console HTTP ${res.status} 非 JSON 响应`)
-  }
-  if (!res.ok) throw new Error(`DuMate console HTTP ${res.status}`)
-  if (payload?.code !== 0 || payload?.success === false) throw consoleError(payload, `code=${payload?.code}`)
-  return payload?.result
+  return result
 }
 
 async function validateConsoleSession(cookies) {
   const header = buildCookieHeader(cookies, CONSOLE_HOST)
-  return await consoleGet("/api/dumate/user/info", header)
+  const { result, setCookies } = await consoleRequest("/api/dumate/user/info", {
+    redirect: "manual",
+    headers: {
+      Cookie: header,
+      "User-Agent": UA,
+      Accept: "application/json",
+      Referer: `${CONSOLE_BASE}/`,
+    },
+  })
+  return { info: result, cookies: mergeCookies(cookies, setCookies) }
 }
 
 // ---- Gateway token (single-flight cache) -----------------------------------
@@ -452,20 +490,8 @@ function execText(file, args, timeout = 4000) {
   })
 }
 
-async function detectWindowsBrowserOrder() {
-  if (process.platform !== "win32") return ["edge", "chrome", "brave", "chromium"]
-  const out = await execText("reg", [
-    "query",
-    "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice",
-    "/v",
-    "ProgId",
-  ], 2500)
-  if (/ChromeHTML/i.test(out)) return ["chrome", "edge", "brave", "chromium"]
-  if (/BraveHTML/i.test(out)) return ["brave", "edge", "chrome", "chromium"]
-  return ["edge", "chrome", "brave", "chromium"]
-}
-
 async function findBrowserExecutables() {
+  const explicit = String(process.env.DUMATE_CHROME_PATH ?? process.env.DUMATE_BROWSER_PATH ?? "").trim()
   const byFamily = { edge: [], chrome: [], brave: [], chromium: [] }
   if (process.platform === "win32") {
     const roots = [process.env["PROGRAMFILES(X86)"], process.env.PROGRAMFILES, process.env.LOCALAPPDATA].filter(Boolean)
@@ -481,12 +507,12 @@ async function findBrowserExecutables() {
     byFamily.chromium.push("/Applications/Chromium.app/Contents/MacOS/Chromium")
   } else {
     byFamily.edge.push("/usr/bin/microsoft-edge")
-    byFamily.chrome.push("/usr/bin/google-chrome")
+    byFamily.chrome.push("/usr/bin/google-chrome", "/usr/bin/google-chrome-stable")
     byFamily.chromium.push("/usr/bin/chromium", "/usr/bin/chromium-browser")
     byFamily.brave.push("/usr/bin/brave-browser")
   }
-  const order = await detectWindowsBrowserOrder()
-  const out = []
+  const order = ["edge", "chrome", "brave", "chromium"]
+  const out = explicit ? [explicit] : []
   for (const fam of order) out.push(...(byFamily[fam] || []))
   return out.filter((p) => {
     try {
@@ -539,6 +565,22 @@ async function openCdpWebSocket(wsUrl) {
   }
 }
 
+async function killProcessTree(child) {
+  if (!child) return
+  if (process.platform === "win32" && child.pid) {
+    await new Promise((resolve) => {
+      try {
+        execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], { timeout: 4000, windowsHide: true }, () => resolve())
+      } catch {
+        resolve()
+      }
+    })
+  }
+  try {
+    if (!child.killed) child.kill()
+  } catch {}
+}
+
 async function launchIsolatedCdpBrowser(url, signal) {
   if (process.env.DUMATE_NO_BROWSER === "1") throw new Error("DUMATE_NO_BROWSER=1，禁止启动本机浏览器")
   const bins = await findBrowserExecutables()
@@ -548,27 +590,49 @@ async function launchIsolatedCdpBrowser(url, signal) {
   let exited = false
   let spawnErr = null
   let cdp = null
+  let preferPageTarget = false
 
-  const cleanup = async () => {
+  const closeCdp = () => {
     try {
       cdp?.close?.()
     } catch {}
     cdp = null
-    try {
-      if (child && !child.killed) child.kill()
-    } catch {}
+  }
+
+  const cleanup = async () => {
+    closeCdp()
+    await sleep(100)
+    await killProcessTree(child)
     await sleep(250)
-    try {
-      rmSync(profileDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 })
-    } catch {}
+    for (let i = 0; i < 8; i++) {
+      try {
+        rmSync(profileDir, { recursive: true, force: true })
+        break
+      } catch {
+        await sleep(300)
+      }
+    }
   }
 
   try {
-    child = spawn(
-      bins[0],
-      [`--user-data-dir=${profileDir}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--new-window", url],
-      { stdio: ["ignore", "ignore", "ignore"], detached: false, windowsHide: false },
-    )
+    const args = [
+      `--user-data-dir=${profileDir}`,
+      "--remote-debugging-port=0",
+      "--remote-debugging-address=127.0.0.1",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-sync",
+      "--disable-default-apps",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--disable-extensions",
+      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider",
+      "--new-window",
+      `--crash-dumps-dir=${tmpdir()}`,
+      url,
+    ]
+    child = spawn(bins[0], args, { stdio: ["ignore", "ignore", "ignore"], detached: true, windowsHide: false })
+    child.unref?.()
     child.on("error", (e) => { spawnErr = e })
     child.on("exit", () => { exited = true })
     const portFile = join(profileDir, "DevToolsActivePort")
@@ -597,16 +661,19 @@ async function launchIsolatedCdpBrowser(url, signal) {
       async readCookies() {
         if (exited) return []
         if (!cdp) {
-          let wsUrl = browserWsPath ? `ws://127.0.0.1:${port}${browserWsPath}` : ""
-          let useStorage = true
-          try {
-            const list = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) })).json()
-            const page = Array.isArray(list) ? list.find((t) => t.type === "page" && t.webSocketDebuggerUrl) : null
-            if (page?.webSocketDebuggerUrl) {
-              wsUrl = page.webSocketDebuggerUrl
-              useStorage = false
-            }
-          } catch {}
+          let wsUrl = !preferPageTarget && browserWsPath ? `ws://127.0.0.1:${port}${browserWsPath}` : ""
+          let useStorage = Boolean(wsUrl)
+          if (!wsUrl) {
+            try {
+              const list = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) })).json()
+              const pages = Array.isArray(list) ? list.filter((t) => t.type === "page" && t.webSocketDebuggerUrl) : []
+              const page = pages.find((t) => /^https?:\/\//i.test(t.url || "")) || pages[0]
+              if (page?.webSocketDebuggerUrl) {
+                wsUrl = page.webSocketDebuggerUrl
+                useStorage = false
+              }
+            } catch {}
+          }
           if (!wsUrl) return []
           cdp = await openCdpWebSocket(wsUrl)
           cdp._useStorage = useStorage
@@ -615,10 +682,8 @@ async function launchIsolatedCdpBrowser(url, signal) {
           const res = await cdp.send(cdp._useStorage ? "Storage.getCookies" : "Network.getAllCookies")
           return filterBaiduCookies(res?.cookies)
         } catch {
-          try {
-            cdp.close()
-          } catch {}
-          cdp = null
+          if (cdp?._useStorage) preferPageTarget = true
+          closeCdp()
           return []
         }
       },
@@ -637,7 +702,9 @@ async function launchIsolatedCdpBrowser(url, signal) {
 async function browserAutoSignIn(opts = {}) {
   const timeoutMs = Number(opts.timeoutMs) || 5 * 60_000
   const pollMs = Number(opts.pollIntervalMs) || 1200
-  const launcher = typeof opts.launchBrowser === "function" ? opts.launchBrowser : launchIsolatedCdpBrowser
+  const probeRetryMs = Number(opts.probeRetryMs) || 3000
+  const customLauncher = typeof opts.launchBrowser === "function" ? opts.launchBrowser : null
+  const launcher = customLauncher || launchIsolatedCdpBrowser
   const onSuccess = typeof opts.onSuccess === "function" ? opts.onSuccess : null
   const outerSignal = opts.signal
 
@@ -650,33 +717,64 @@ async function browserAutoSignIn(opts = {}) {
     }
   }
 
-  let browser = null
-  let cleaned = false
-  const closeBrowser = async () => {
-    if (cleaned) return
-    cleaned = true
-    try {
-      await browser?.close?.()
-    } catch {}
-  }
-
-  try {
-    browser = await launcher(LOGIN_URL, outerSignal)
-  } catch (e) {
-    await closeBrowser()
-    return {
-      url: "",
-      instructions: "",
-      method: "auto",
-      callback: async () => ({
-        type: "failed",
-        error: `未能启动本机自动捕获浏览器（${e?.message ?? e}）；可改用「系统默认浏览器 / 切换新账号」或「手动粘贴 Cookie / JSON」`,
-      }),
+  // 默认启动路径在 authorize() 即快速校验浏览器可用性，避免没有安装 Chrome/Edge 时还提示「已打开」
+  if (!customLauncher) {
+    if (process.env.DUMATE_NO_BROWSER === "1") {
+      return {
+        url: "",
+        instructions: "",
+        method: "auto",
+        callback: async () => ({
+          type: "failed",
+          error: "DUMATE_NO_BROWSER=1，禁止启动本机浏览器；请改用「手动粘贴 Cookie / JSON」",
+        }),
+      }
+    }
+    const bins = await findBrowserExecutables()
+    if (!bins.length) {
+      return {
+        url: "",
+        instructions: "",
+        method: "auto",
+        callback: async () => ({
+          type: "failed",
+          error: "未找到可用的本机 Edge / Chrome / Chromium 浏览器；可改用「系统默认浏览器 / 切换新账号」或「手动粘贴 Cookie / JSON」",
+        }),
+      }
     }
   }
 
+  let browser = null
+  let cleaned = false
+  const launchAbort = new AbortController()
+  const onOuterAbortLaunch = () => launchAbort.abort()
+  outerSignal?.addEventListener?.("abort", onOuterAbortLaunch, { once: true })
+
+  // 不在 authorize() 内阻塞等待浏览器冷启动写 DevToolsActivePort，防止宿主 RPC 超时
+  const browserPromise = Promise.resolve().then(() => launcher(LOGIN_URL, launchAbort.signal))
+  browserPromise.then(
+    (b) => {
+      browser = b
+      if (cleaned) {
+        try { void b?.close?.() } catch {}
+      }
+    },
+    () => {},
+  )
+
+  const closeBrowser = async () => {
+    if (cleaned) return
+    cleaned = true
+    launchAbort.abort()
+    outerSignal?.removeEventListener?.("abort", onOuterAbortLaunch)
+    const target = browser || (await browserPromise.catch(() => null))
+    try {
+      await target?.close?.()
+    } catch {}
+  }
+
   return {
-    url: LOGIN_URL,
+    url: "",
     opened: true,
     instructions: "已在隔离的本机浏览器窗口打开百度搭子登录页：扫码或输入账号完成登录后会自动捕获 Cookie 并关闭窗口，无需手动 F12 复制。",
     method: "auto",
@@ -690,16 +788,29 @@ async function browserAutoSignIn(opts = {}) {
       sig?.addEventListener?.("abort", onAbort, { once: true })
       outerSignal?.addEventListener?.("abort", onAbort, { once: true })
 
-      const deadline = Date.now() + timeoutMs
-      let firstSessionWithoutCsrfAt = 0
-      let lastProbedHash = ""
       try {
+        try {
+          browser = await browserPromise
+        } catch (e) {
+          return {
+            type: "failed",
+            error: `未能启动本机自动捕获浏览器（${e?.message ?? e}）；可改用「系统默认浏览器 / 切换新账号」或「手动粘贴 Cookie / JSON」`,
+          }
+        }
+
+        const deadline = Date.now() + timeoutMs
+        let firstSessionWithoutCsrfAt = 0
+        let lastProbedHash = ""
+        let lastProbedAt = 0
+        let lastProbeError = ""
+
         while (Date.now() < deadline) {
           if (sig?.aborted || outerSignal?.aborted) {
             return { type: "failed", error: "DuMate 登录已取消" }
           }
           if (browser?.isClosed?.()) {
-            return { type: "failed", error: "登录窗口已关闭，未检测到完整的百度登录状态" }
+            const detail = lastProbeError ? `（最近验证提示：${lastProbeError}）` : ""
+            return { type: "failed", error: `登录窗口已关闭，未检测到完整的百度登录状态${detail}` }
           }
           const rawCookies = await browser.readCookies().catch(() => [])
           const cookies = filterBaiduCookies(rawCookies)
@@ -715,19 +826,23 @@ async function browserAutoSignIn(opts = {}) {
             }
             const header = buildCookieHeader(cookies, CONSOLE_HOST)
             const hash = createHash("sha256").update(header).digest("hex")
-            if (hash !== lastProbedHash) {
+            if (hash !== lastProbedHash || Date.now() - lastProbedAt >= probeRetryMs) {
               lastProbedHash = hash
+              lastProbedAt = Date.now()
               try {
-                const info = await consoleGet("/api/dumate/user/info", header)
-                const res = successOf({ cookies, info, source: "browser" })
+                const { info, cookies: verifiedCookies } = await validateConsoleSession(cookies)
+                const res = successOf({ cookies: verifiedCookies, info, source: "browser" })
                 onSuccess?.(res)
                 return res
-              } catch {}
+              } catch (e) {
+                lastProbeError = cardText(e?.message ?? e)
+              }
             }
           }
           await sleep(pollMs)
         }
-        return { type: "failed", error: "DuMate 浏览器登录等待超时（5 分钟），请重试" }
+        const detail = lastProbeError ? `（最近验证提示：${lastProbeError}）` : ""
+        return { type: "failed", error: `DuMate 浏览器登录等待超时（5 分钟）${detail}，请重试` }
       } finally {
         sig?.removeEventListener?.("abort", onAbort)
         outerSignal?.removeEventListener?.("abort", onAbort)
@@ -1083,12 +1198,11 @@ async function defaultBrowserSignIn({ switchAccount = false, excludedUids = new 
         const raw = String(input ?? "").trim()
         if (raw) {
           const cookies = parseCookieString(raw)
-          const missing = REQUIRED_COOKIES.filter((n) => !cookies.some((c) => c.name === n))
-          if (missing.length) {
-            return { type: "failed", error: `Cookie 缺少关键字段：${missing.join(", ")}。请复制完整 Cookie 头或 Cookie-Editor JSON` }
+          if (!hasRequiredCookies(cookies)) {
+            return { type: "failed", error: `Cookie 缺少关键字段：${SESSION_COOKIE_HINT}。请复制完整 Cookie 头或 Cookie-Editor JSON` }
           }
-          const info = await validateConsoleSession(cookies)
-          const res = successOf({ cookies, info, source: "browser" })
+          const { info, cookies: verifiedCookies } = await validateConsoleSession(cookies)
+          const res = successOf({ cookies: verifiedCookies, info, source: "browser" })
           onSuccess?.(res)
           return res
         }
@@ -1096,10 +1210,10 @@ async function defaultBrowserSignIn({ switchAccount = false, excludedUids = new 
         const jars = await (discoverCookies ?? discoverLocalBaiduCookies)()
         for (const cookies of jars) {
           try {
-            const info = await validateConsoleSession(cookies)
+            const { info, cookies: verifiedCookies } = await validateConsoleSession(cookies)
             const uid = String(info?.bceAccountId ?? "").trim()
             if (switchAccount && uid && excludedUids.has(uid)) continue
-            const res = successOf({ cookies, info, source: "browser" })
+            const res = successOf({ cookies: verifiedCookies, info, source: "browser" })
             onSuccess?.(res)
             return res
           } catch {}
@@ -1136,10 +1250,13 @@ async function desktopSignIn({ timeoutMs = 5 * 60_000, signal: outerSignal, onSu
 
   const finalizeDesktop = async (picked) => {
     let info = null
+    let cookies = picked.cookies
     try {
-      info = await validateConsoleSession(picked.cookies)
+      const checked = await validateConsoleSession(picked.cookies)
+      info = checked.info
+      cookies = checked.cookies
     } catch {}
-    const res = successOf({ cookies: picked.cookies, info, desktop: picked, source: "desktop", profileId: picked.profileId })
+    const res = successOf({ cookies, info, desktop: picked, source: "desktop", profileId: picked.profileId })
     onSuccess?.(res)
     return res
   }
@@ -1249,7 +1366,7 @@ async function desktopSignIn({ timeoutMs = 5 * 60_000, signal: outerSignal, onSu
 function manualCookieSignIn({ onSuccess } = {}) {
   return {
     url: "",
-    instructions: "粘贴完整的 Cookie 字符串（name=value; name2=value2 格式）或 Cookie-Editor 导出的 JSON 数组（需包含 bce-sessionid）：",
+    instructions: `粘贴完整的 Cookie 字符串（name=value; name2=value2 格式）或 Cookie-Editor 导出的 JSON 数组（需包含 ${SESSION_COOKIE_HINT}）：`,
     method: "code",
     async callback(input) {
       const cookies = parseCookieString(input)
@@ -1258,12 +1375,12 @@ function manualCookieSignIn({ onSuccess } = {}) {
           type: "failed",
           error: !cookies.length
             ? "无法解析 Cookie（支持请求头 name=value; ... 或 JSON 数组）"
-            : `Cookie 缺少关键字段：${REQUIRED_COOKIES.join(", ")}`,
+            : `Cookie 缺少关键字段：${SESSION_COOKIE_HINT}`,
         }
       }
       try {
-        const info = await validateConsoleSession(cookies)
-        const res = successOf({ cookies, info, source: "manual" })
+        const { info, cookies: verifiedCookies } = await validateConsoleSession(cookies)
+        const res = successOf({ cookies: verifiedCookies, info, source: "manual" })
         onSuccess?.(res)
         return res
       } catch (e) {
